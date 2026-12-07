@@ -109,13 +109,17 @@ enum Shell {
     /// time of writing) reads the same keychain entry, so the UI could say "logged in" while
     /// every request went out over an older protocol - and its errors look nothing like the
     /// bundled one's. A missing binary now means a broken bundle, not "use something else".
-    private static func bundledURL(_ command: String) -> URL? {
+    static func bundledToolURL(_ command: String) -> URL? {
         resourceBundle.url(forResource: command, withExtension: nil, subdirectory: "bin")
+    }
+
+    private static func bundledURL(_ command: String) -> URL? {
+        bundledToolURL(command)
     }
 
     /// Environment for the child process. The PATH entries below are inherited by whatever the
     /// tool spawns - they are *not* a lookup path for the tool itself (see `bundledURL(_:)`).
-    private static func makeEnv() -> [String: String] {
+    static func childEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = env["HOME"] ?? "/Users/\(NSUserName())"
         let extraPaths = [
@@ -125,6 +129,10 @@ enum Shell {
         let currentPath = env["PATH"] ?? "/usr/bin"
         env["PATH"] = (extraPaths + [currentPath]).joined(separator: ":")
         return env
+    }
+
+    private static func makeEnv() -> [String: String] {
+        childEnvironment()
     }
 
     /// Shared implementation for both run and runWithProgress.

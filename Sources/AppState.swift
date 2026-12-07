@@ -45,13 +45,23 @@ class AppState {
     /// The login in flight, so the sheet's Stop button has something to cancel.
     private var loginTask: Task<Void, Never>?
 
+    /// Event-driven USB monitor (`/var/run/usbmuxd`) + debounced refresh task.
+    @ObservationIgnored private var usbMuxMonitor: USBMuxMonitor?
+    @ObservationIgnored private var usbDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var deviceFallbackTask: Task<Void, Never>?
+
     init() {
-        // A login in flight must not outlive the app: ipatool would keep provisioning for
-        // ~20 minutes with nobody left to show it or to kill it (observed as an orphan
-        // reparented to launchd).
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.usbMuxMonitor?.stop()
+            }
+            Task {
+                await MetadataCache.shared.flush()
+                await SharedMetadataService.shared.flush()
+            }
+            IPAToolRPC.terminateSync()
             Shell.stopAll()
         }
     }
@@ -62,6 +72,7 @@ class AppState {
     var versionsError: String?
     var selectedVersion: AppVersion?
     var manualVersionId = ""
+    @ObservationIgnored private var currentAppId: Int64?
 
     // Download progress (0.0 - 1.0, nil when not downloading)
     var downloadProgress: Double?
@@ -84,13 +95,10 @@ class AppState {
         return nil
     }
 
-    // Device polling
-    private var devicePollTask: Task<Void, Never>?
-
     // MARK: - Startup
 
     func initialize() async {
-        Logger.shared.info("App initializing (dependencies / devices / apps)...")
+        Logger.shared.info("App initializing (dependencies / auth + devices in parallel)...")
         initPhase = .checkingDependencies
         let stale = AppStoreService.discardStaleWorkspaces()
         if stale > 0 {
@@ -103,54 +111,78 @@ class AppState {
             return
         }
 
-        initPhase = .checkingAuth
-        await checkAuth()
-
+        // Run auth check and USB device detection in parallel to cut startup latency.
         initPhase = .detectingDevices
-        await refreshDevices()
+        async let authCheck: Void = checkAuth()
+        async let deviceCheck: Void = refreshDevices()
+        _ = await (authCheck, deviceCheck)
+
+        if isAuthenticated {
+            // Warm up ModernADI + assets + URL bag in the background right away.
+            AppStoreService.warmup()
+        }
 
         initPhase = .ready
         Logger.shared.info("App initialization complete")
-        startDevicePolling()
+        startDeviceMonitoring()
     }
 
-    private func startDevicePolling() {
-        devicePollTask?.cancel()
-        devicePollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                // Poll quietly (don't spam the log) and only refresh when a device appears/disappears.
-                try? await Task.sleep(for: .seconds(15))
-                guard !Task.isCancelled else { break }
-
-                let udids = await DeviceService.listDeviceUDIDs(quiet: true)
-                let currentIds = self?.devices.map(\.id) ?? []
-
-                // Only refresh if device list changed
-                if Set(udids) != Set(currentIds) {
-                    await self?.refreshDevices()
-                }
+    private func startDeviceMonitoring() {
+        usbMuxMonitor?.stop()
+        let monitor = USBMuxMonitor { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.scheduleUSBRefresh()
             }
+        }
+        monitor.start()
+        usbMuxMonitor = monitor
+
+        // Low-frequency fallback (60s) in case usbmuxd was unavailable or restarted.
+        deviceFallbackTask?.cancel()
+        deviceFallbackTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { break }
+                await self?.refreshDevicesIfChanged()
+            }
+        }
+    }
+
+    private func scheduleUSBRefresh() {
+        usbDebounceTask?.cancel()
+        usbDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            await self?.refreshDevicesIfChanged()
+        }
+    }
+
+    private func refreshDevicesIfChanged() async {
+        let udids = await DeviceService.listDeviceUDIDs(quiet: true)
+        let currentIds = devices.map(\.id)
+        if Set(udids) != Set(currentIds) {
+            await refreshDevices()
         }
     }
 
     // MARK: - Auth Error Handling
 
-    private static let authErrorPatterns = [
+    nonisolated private static let authErrorPatterns = [
         "password token is expired", "token is expired",
         "authentication required", "not authenticated",
         "unsupported protocol scheme",
         "could not be found in the keyring", "failed to get account",
+        "store amd state is not provisioned",
     ]
 
     nonisolated static func looksLikeAuthError(_ message: String) -> Bool {
         authErrorPatterns.contains { message.localizedCaseInsensitiveContains($0) }
     }
 
-    /// Check if an error is auth-related; if so, prompt login and retry.
-    /// Returns true if re-login was triggered (caller should abort current flow).
     private func handleAuthErrorIfNeeded(_ error: Error, retry: @escaping @MainActor () async -> Void) -> Bool {
+        let isAuthCode = (error as? IPAToolRPC.RPCError)?.code == "auth_expired"
         let msg = error.localizedDescription
-        if Self.looksLikeAuthError(msg) {
+        if isAuthCode || Self.looksLikeAuthError(msg) {
             Logger.shared.warn("Auth error detected, prompting re-login: \(msg)")
             isAuthenticated = false
             authStep = .credentials
@@ -187,7 +219,6 @@ class AppState {
         isAuthenticated = await AppStoreService.isAuthenticated()
     }
 
-    /// Entry point for the sheet. While it runs, the primary button becomes Stop.
     func startLogin() {
         guard loginTask == nil else { return }
         loginTask = Task { [weak self] in
@@ -196,9 +227,6 @@ class AppState {
         }
     }
 
-    /// macOS convention: the button that started the operation becomes Stop in place
-    /// (Xcode's Run -> Stop). Cancelling the Task reaches the child through Shell's
-    /// cancellation handler, so ipatool is really terminated, not just abandoned.
     func stopLogin() {
         Logger.shared.info("Login stopped by user")
         loginTask?.cancel()
@@ -209,13 +237,10 @@ class AppState {
         Logger.shared.info("Login started (\(is2FA ? "2FA verification" : "credentials"))")
         status = .loading(
             is2FA || AppStoreService.assetsReady()
-                ? "Preparing authentication, first login may take a few minutes..."
+                ? "Signing in..."
                 : "First login: preparing Apple assets..."
         )
 
-        // ipatool provisions its SAP assets silently before it even tries to sign in, and it
-        // cannot report anything while doing so. Watch its workspace instead, so the sheet
-        // shows progress for the minutes this takes instead of a frozen spinner.
         let preexisting = AppStoreService.workspaceNames()
         let monitor = Task { @MainActor in
             let started = Date()
@@ -228,11 +253,6 @@ class AppState {
         }
         defer { monitor.cancel() }
         do {
-            // Deliberately do not revoke the existing session before logging in.
-            // Apple's auth edge intermittently rejects or redirects a login
-            // (HTTP 301/403/204); revoking first turned such a transient failure
-            // into a logout that also lost a previously working session. ipatool
-            // overwrites the stored account on success anyway.
             let result = try await AppStoreService.login(
                 email: email, password: password,
                 authCode: is2FA ? authCode : nil,
@@ -248,7 +268,6 @@ class AppState {
                 authCode = ""
                 authStep = .credentials
 
-                // Retry the action that triggered re-login
                 if let retry = retryAfterLogin {
                     retryAfterLogin = nil
                     await retry()
@@ -317,13 +336,15 @@ class AppState {
         storeInfo = nil
         resetMetadataLoads()
         versions = []
+        currentAppId = nil
         selectedVersion = nil
         versionsError = nil
         manualVersionId = ""
 
-        // Load store info and versions in parallel
+        // Fetch iTunes store info, shared global metadata cache, and App Store version list in parallel.
+        let sharedTask = Task { await SharedMetadataService.shared.fetchAll(bundleId: app.bundleId) }
         async let info: Void = loadStoreInfo(for: app.bundleId)
-        async let vers: Void = loadVersions(for: app.bundleId)
+        async let vers: Void = loadVersions(for: app.bundleId, sharedMetadataTask: sharedTask)
         _ = await (info, vers)
     }
 
@@ -331,18 +352,60 @@ class AppState {
         storeInfo = await AppStoreService.lookupApp(bundleId: bundleId)
     }
 
-    func loadVersions(for bundleId: String) async {
+    func loadVersions(
+        for bundleId: String,
+        sharedMetadataTask: Task<[String: VersionMetadata], Never>? = nil
+    ) async {
         isLoadingVersions = true
         versionsError = nil
         defer { isLoadingVersions = false }
 
+        let remoteTask = sharedMetadataTask ?? Task {
+            await SharedMetadataService.shared.fetchAll(bundleId: bundleId)
+        }
+
         do {
-            let versionIds = try await AppStoreService.listVersions(bundleId: bundleId)
-            // The user may have picked another app during the (minute-long) request.
+            async let listTask = AppStoreService.listVersions(bundleId: bundleId)
+            async let localCacheTask = MetadataCache.shared.getAll(bundleId: bundleId)
+
+            let listResult = try await listTask
+            let localCached = await localCacheTask
+            let sharedCached = await remoteTask.value
+
             guard selectedApp?.bundleId == bundleId else { return }
+
             resetMetadataLoads()
-            versions = versionIds.reversed().map { AppVersion(id: $0) }
+            currentAppId = listResult.appId
+
+            // Merge local disk cache + shared Cloudflare cache immediately so known versions
+            // render with zero per-row network calls.
+            var merged = sharedCached
+            for (vid, meta) in localCached {
+                merged[vid] = meta
+            }
+
+            if !sharedCached.isEmpty {
+                await MetadataCache.shared.setBatch(bundleId: bundleId, entries: sharedCached)
+            }
+
+            versions = listResult.versionIds.reversed().map { vid in
+                var item = AppVersion(id: vid)
+                if let meta = merged[vid] {
+                    item.version = meta.displayVersion
+                    item.releaseDate = meta.releaseDate
+                    item.metadataLoaded = true
+                }
+                return item
+            }
+
+            // Backfill any locally cached entries that were missing from the shared cache.
+            for (vid, meta) in localCached where sharedCached[vid] == nil {
+                await SharedMetadataService.shared.enqueueUpload(
+                    bundleId: bundleId, versionId: vid, metadata: meta
+                )
+            }
         } catch {
+            remoteTask.cancel()
             if handleAuthErrorIfNeeded(error, retry: { [weak self] in
                 guard let self, let app = self.selectedApp else { return }
                 await self.loadVersions(for: app.bundleId)
@@ -353,37 +416,14 @@ class AppState {
         }
     }
 
-    /// How many `get-version-metadata` calls may run at once, sized to the machine.
-    ///
-    /// Each call is a separate ipatool process that peaks at ~590MB and, for apps with many
-    /// files, keeps about one core busy (ipatool 2.8.1, M2 Max: Alipay 62s wall / 48s CPU,
-    /// majd/ipatool#663). Under 2.8.0 starting one per visible row (~15 at once) starved
-    /// them all past the timeout. So: half the performance cores, and one call per 4GB of
-    /// RAM, clamped to 2...6. That is 2 on an 8GB M1 Air and 4 on a 16GB M2 Pro or more.
-    private static let maxConcurrentMetadataLoads: Int = {
-        var perfCores: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        if sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &size, nil, 0) != 0 || perfCores <= 0 {
-            perfCores = Int32(ProcessInfo.processInfo.activeProcessorCount / 2)
-        }
-        let byCores = Int(perfCores) / 2
-        let byMemory = Int(ProcessInfo.processInfo.physicalMemory >> 30) / 4
-        let limit = min(max(min(byCores, byMemory), 2), 6)
-        Logger.shared.info("Metadata concurrency: \(limit) (perf cores \(perfCores), RAM \(ProcessInfo.processInfo.physicalMemory >> 30)GB)")
-        return limit
-    }()
+    /// Persistent RPC shares one warm runtime and direct HTTP Range reads, so 8 concurrent
+    /// metadata fetches use negligible memory and finish a full screen in ~1 second.
+    private static let maxConcurrentMetadataLoads = 8
 
-    /// Version IDs waiting for a metadata slot, oldest request first.
     @ObservationIgnored private var metadataQueue: [String] = []
     @ObservationIgnored private var metadataInFlight: Set<String> = []
     @ObservationIgnored private var metadataWorkers: [UUID: Task<Void, Never>] = [:]
 
-    /// Request metadata for a version (called when its row appears, or on retry).
-    ///
-    /// Costs one `ipatool get-version-metadata` call per version: a signed App Store
-    /// request plus a ranged read of the IPA (~160 KB). Kept lazy, queued and disk-cached.
-    /// `jumpQueue` puts an explicit retry first: appended, it waited behind every row
-    /// already queued (~90s in testing) for a click the user expects to act now.
     func loadMetadataIfNeeded(for versionId: String, jumpQueue: Bool = false) async {
         guard let app = selectedApp,
               let idx = versions.firstIndex(where: { $0.id == versionId }),
@@ -393,7 +433,6 @@ class AppState {
         else { return }
         let bundleId = app.bundleId
 
-        // Check disk cache first
         if let cached = await MetadataCache.shared.get(
             bundleId: bundleId, versionId: versionId
         ) {
@@ -401,7 +440,6 @@ class AppState {
             return
         }
 
-        // Re-check after the await: the app may have changed, or another call queued it.
         guard selectedApp?.bundleId == bundleId,
               let idx = versions.firstIndex(where: { $0.id == versionId }),
               !versions[idx].metadataLoaded,
@@ -418,9 +456,6 @@ class AppState {
         startMetadataWorkers()
     }
 
-    /// A row scrolled out of view: drop its request if it has not started yet, so the
-    /// slots go to the rows the user is looking at. A request already running finishes
-    /// and is cached.
     func cancelMetadataLoad(for versionId: String) {
         metadataQueue.removeAll { $0 == versionId }
     }
@@ -438,22 +473,25 @@ class AppState {
     private func runMetadataWorker() async {
         while !Task.isCancelled, !metadataQueue.isEmpty {
             guard let bundleId = selectedApp?.bundleId else { return }
+            let appId = currentAppId
             let versionId = metadataQueue.removeFirst()
             metadataInFlight.insert(versionId)
             defer { metadataInFlight.remove(versionId) }
 
             do {
                 let metadata = try await AppStoreService.getVersionMetadata(
-                    bundleId: bundleId, versionId: versionId
+                    bundleId: bundleId, appId: appId, versionId: versionId
                 )
                 apply(metadata: metadata, for: versionId, bundleId: bundleId)
                 if let metadata {
                     await MetadataCache.shared.set(
                         bundleId: bundleId, versionId: versionId, metadata: metadata
                     )
+                    await SharedMetadataService.shared.enqueueUpload(
+                        bundleId: bundleId, versionId: versionId, metadata: metadata
+                    )
                 }
             } catch {
-                // Cancelled means the user moved to another app: nothing to report.
                 if Task.isCancelled || error is CancellationError { return }
                 Logger.shared.warn("Version metadata \(bundleId) \(versionId) failed: \(error.localizedDescription)")
                 markMetadataFailed(versionId, bundleId: bundleId)
@@ -461,8 +499,6 @@ class AppState {
         }
     }
 
-    /// Stop everything queued or running for the previous version list. Cancelling a
-    /// worker kills its ipatool child (Shell.run's cancellation handler).
     private func resetMetadataLoads() {
         metadataQueue.removeAll()
         metadataInFlight.removeAll()
@@ -471,7 +507,6 @@ class AppState {
     }
 
     private func apply(metadata: VersionMetadata?, for versionId: String, bundleId: String) {
-        // The user may have switched apps while the request was in flight.
         guard selectedApp?.bundleId == bundleId,
               let idx = versions.firstIndex(where: { $0.id == versionId })
         else { return }
@@ -486,7 +521,6 @@ class AppState {
         guard selectedApp?.bundleId == bundleId,
               let idx = versions.firstIndex(where: { $0.id == versionId })
         else { return }
-        // Deliberately not metadataLoaded: a failure is not an answer, so the row can retry.
         versions[idx].metadataFailed = true
     }
 
@@ -499,6 +533,7 @@ class AppState {
         do {
             let ipaPath = try await AppStoreService.download(
                 bundleId: app.bundleId,
+                appId: currentAppId,
                 versionId: effectiveVersionId
             ) { [weak self] progress in
                 Task { @MainActor in
@@ -506,17 +541,33 @@ class AppState {
                 }
             }
 
+            downloadProgress = 0
+            let via = device.connectionType.map { " via \($0)" } ?? ""
+            status = .loading("Uploading \(app.name) to \(device.name)\(via)...")
+            try await DeviceService.installIPA(udid: device.id, path: ipaPath) { [weak self] prog in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let fraction = min(max(Double(prog.percent) / 100.0, 0), 1)
+                    self.downloadProgress = fraction
+                    switch prog.phase {
+                    case "uploading":
+                        self.status = .loading("Uploading \(app.name) to \(device.name)\(via)...")
+                    case "installing":
+                        if let st = prog.status, !st.isEmpty {
+                            self.status = .loading("Installing \(app.name) (\(st))...")
+                        } else {
+                            self.status = .loading("Installing \(app.name)...")
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+
             downloadProgress = nil
-            status = .loading("Installing \(app.name)...")
-            try await DeviceService.installIPA(udid: device.id, path: ipaPath)
-
-            // Clean up
-            try? FileManager.default.removeItem(atPath: ipaPath)
-
             Logger.shared.info("Successfully installed \(app.name)")
             status = .success("Successfully installed \(app.name)")
             await loadApps(for: device)
-            // Update selectedApp to reflect the new installed version
             if let updated = installedApps.first(where: { $0.bundleId == app.bundleId }) {
                 selectedApp = updated
             }

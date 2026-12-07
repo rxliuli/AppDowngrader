@@ -89,8 +89,9 @@ elif mode == "tool":
     tool = find(sys.argv[4])
     canonical = json.dumps(tool, sort_keys=True, separators=(",", ":"))
     key = hashlib.sha256((fmt + canonical).encode()).hexdigest()[:12]
+    src_type = tool.get("source", {}).get("type", "release")
     emit([tool["name"], tool["version"], tool.get("strip", ""),
-          ",".join(tool["archs"]), key])
+          ",".join(tool["archs"]), key, src_type])
 elif mode == "inputs":
     for entry in find(sys.argv[4])["inputs"]:
         emit([entry["arch"], entry["sha256"], entry["member"], entry["url"]])
@@ -157,7 +158,22 @@ while IFS= read -r name; do
     [ -n "$name" ] || continue
 
     tool_line=$(manifest_query tool "$name")
-    IFS=$'\x1f' read -r _ version strip archs cachekey <<<"$tool_line"
+    IFS=$'\x1f' read -r _ version strip archs cachekey src_type <<<"$tool_line"
+
+    if [ "$src_type" = "git" ]; then
+        case "$name" in
+            ipatool) build_script="$SCRIPT_DIR/build-ipatool.sh" ;;
+            ios) build_script="$SCRIPT_DIR/build-go-ios.sh" ;;
+            *) echo "error: no build script for git tool '$name'" >&2; exit 1 ;;
+        esac
+        if [ "$force" -eq 1 ]; then
+            bash "$build_script" --force
+        else
+            bash "$build_script"
+        fi
+        continue
+    fi
+
     cache_dir="$CACHE_ROOT/$name-$version-$cachekey"
     staged="$cache_dir/$name"
 

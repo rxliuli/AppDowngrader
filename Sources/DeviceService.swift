@@ -27,20 +27,13 @@ enum DeviceService {
     }
 
     static func getDeviceInfo(udid: String) async throws -> Device {
-        // Get product type and version from list --details
-        async let detailsResult = Shell.run(
+        let details = try await Shell.run(
             "ios", arguments: ["list", "--details", "--udid=\(udid)"]
         )
-        // Get device name separately
-        async let nameResult = Shell.run(
-            "ios", arguments: ["devicename", "--udid=\(udid)"]
-        )
-
-        let details = try await detailsResult
-        let nameRes = try await nameResult
 
         var productType = "Unknown"
         var iosVersion = "Unknown"
+        var name: String?
 
         if details.succeeded,
            let json = parseJSON(details.stdout) as? [String: Any],
@@ -48,16 +41,29 @@ enum DeviceService {
            let device = list.first {
             productType = device["ProductType"] as? String ?? "Unknown"
             iosVersion = device["ProductVersion"] as? String ?? "Unknown"
+            if let dn = device["DeviceName"] as? String, !dn.isEmpty {
+                name = dn
+            }
         }
 
-        var name = udid
-        if nameRes.succeeded,
-           let json = parseJSON(nameRes.stdout) as? [String: Any],
-           let deviceName = json["devicename"] as? String {
-            name = deviceName
+        // Only spawn a second `ios devicename` process if `list --details` omitted DeviceName.
+        if name == nil {
+            if let nameRes = try? await Shell.run("ios", arguments: ["devicename", "--udid=\(udid)"]),
+               nameRes.succeeded,
+               let json = parseJSON(nameRes.stdout) as? [String: Any],
+               let deviceName = json["devicename"] as? String, !deviceName.isEmpty {
+                name = deviceName
+            }
         }
 
-        return Device(id: udid, name: name, productType: productType, iosVersion: iosVersion)
+        let connTypes = USBMuxMonitor.connectionTypes()
+        return Device(
+            id: udid,
+            name: name ?? udid,
+            productType: productType,
+            iosVersion: iosVersion,
+            connectionType: connTypes[udid]
+        )
     }
 
     static func listInstalledApps(udid: String) async throws -> [InstalledApp] {
@@ -100,11 +106,34 @@ enum DeviceService {
         }
     }
 
-    static func installIPA(udid: String, path: String) async throws {
-        let result = try await Shell.run(
-            "ios", arguments: ["install", "--path=\(path)", "--udid=\(udid)"],
+    struct InstallProgress: Sendable {
+        let phase: String // "uploading" | "installing" | "done"
+        let status: String?
+        let percent: Int
+    }
+
+    static func installIPA(
+        udid: String,
+        path: String,
+        onProgress: (@Sendable (InstallProgress) -> Void)? = nil
+    ) async throws {
+        let result = try await Shell.runWithProgress(
+            "ios",
+            arguments: ["install", "--path=\(path)", "--udid=\(udid)"],
             timeout: 600
-        )
+        ) { chunk in
+            guard let onProgress else { return }
+            for line in chunk.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("{"),
+                      let data = trimmed.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let phase = obj["phase"] as? String else { continue }
+                let percent = (obj["percent"] as? NSNumber)?.intValue ?? 0
+                let status = obj["status"] as? String
+                onProgress(InstallProgress(phase: phase, status: status, percent: percent))
+            }
+        }
         guard result.succeeded else {
             throw NSError(domain: "DeviceService", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: result.stderr.strippingANSI])

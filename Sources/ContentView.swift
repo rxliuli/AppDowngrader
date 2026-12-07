@@ -176,7 +176,11 @@ struct SidebarView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Label(device.name, systemImage: "iphone")
                             .font(.headline)
-                        Text("iOS \(device.iosVersion) \u{00B7} \(device.productType)")
+                        Text([
+                            "iOS \(device.iosVersion)",
+                            device.productType,
+                            device.connectionType,
+                        ].compactMap { $0 }.joined(separator: " \u{00B7} "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -215,8 +219,8 @@ struct SidebarView: View {
             }
         }
         .searchable(text: $state.searchText, prompt: "Filter apps")
-        .onChange(of: state.selectedApp) { _, newValue in
-            if let app = newValue {
+        .onChange(of: state.selectedApp?.id) { _, _ in
+            if let app = state.selectedApp {
                 Task { await state.selectApp(app) }
             }
         }

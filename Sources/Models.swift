@@ -5,6 +5,7 @@ struct Device: Identifiable, Hashable {
     let name: String
     let productType: String
     let iosVersion: String
+    var connectionType: String? = nil // "USB" or "Wi-Fi"
 }
 
 struct InstalledApp: Identifiable, Hashable {

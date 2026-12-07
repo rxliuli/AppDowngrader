@@ -14,3 +14,6 @@ AppDowngrader.xcodeproj
 # 的 .copy("bin") 仍有目录可指。
 Sources/bin/*
 !Sources/bin/.gitkeep
+
+worker/node_modules/
+worker/.wrangler/

@@ -1,0 +1,1374 @@
+diff --git a/cmd/common.go b/cmd/common.go
+index b419e7a..dff14c3 100644
+--- a/cmd/common.go
++++ b/cmd/common.go
+@@ -101,7 +101,7 @@ func initWithCommand(cmd *cobra.Command) {
+ 	format := util.Must(OutputFormatFromString(cmd.Flag("format").Value.String()))
+ 
+ 	dependencies.Logger = newLogger(format, verbose)
+-	if cmd.Name() == "mcp" {
++	if cmd.Name() == "mcp" || cmd.Name() == "rpc" {
+ 		dependencies.Logger = log.NewLogger(log.Args{Verbose: verbose, Writer: zerolog.SyncWriter(os.Stderr)})
+ 	}
+ 
+diff --git a/cmd/root.go b/cmd/root.go
+index b2aa044..a6fc025 100644
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -53,6 +53,7 @@ func rootCmd() *cobra.Command {
+ 	cmd.AddCommand(ListVersionsCmd())
+ 	cmd.AddCommand(getVersionMetadataCmd())
+ 	cmd.AddCommand(mcpCmd())
++	cmd.AddCommand(rpcCmd())
+ 
+ 	return cmd
+ }
+diff --git a/cmd/rpc.go b/cmd/rpc.go
+new file mode 100644
+index 0000000..558f467
+--- /dev/null
++++ b/cmd/rpc.go
+@@ -0,0 +1,531 @@
++package cmd
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"os/signal"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/majd/ipatool/v2/pkg/appstore"
++	"github.com/spf13/cobra"
++)
++
++// rpcCmd runs a persistent, concurrent NDJSON JSON-RPC daemon over stdin/stdout.
++// Keeping one process alive avoids repeating Unicorn VM / ModernADI / asset /
++// bag / Keychain cold starts on every request.
++func rpcCmd() *cobra.Command {
++	return &cobra.Command{
++		Use:   "rpc",
++		Short: "Run a persistent NDJSON RPC server over stdio",
++		Args:  cobra.NoArgs,
++		PersistentPreRun: func(cmd *cobra.Command, args []string) {
++			cmd.SetContext(context.WithValue(cmd.Context(), interactiveKey, false))
++			initWithCommand(cmd)
++		},
++		RunE: func(cmd *cobra.Command, args []string) error {
++			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
++			defer stop()
++
++			srv := newRPCServer(dependencies.AppStore)
++			defer srv.close()
++			return srv.run(ctx)
++		},
++	}
++}
++
++type rpcRequest struct {
++	ID     int64           `json:"id"`
++	Method string          `json:"method"`
++	Params json.RawMessage `json:"params,omitempty"`
++}
++
++type rpcResponse struct {
++	ID     int64       `json:"id"`
++	Result interface{} `json:"result,omitempty"`
++	Error  *rpcError   `json:"error,omitempty"`
++}
++
++type rpcError struct {
++	Code    string `json:"code"`
++	Message string `json:"message"`
++}
++
++type rpcServer struct {
++	store     appstore.AppStore
++	fastStore appstore.FastAppStore
++
++	writeMu sync.Mutex
++	enc     *json.Encoder
++
++	inflightMu sync.Mutex
++	inflight   map[int64]context.CancelFunc
++
++	cacheMu     sync.Mutex
++	account     *appstore.Account
++	appCache    map[string]appstore.App
++	refreshOnce sync.Mutex
++}
++
++func newRPCServer(store appstore.AppStore) *rpcServer {
++	fast, _ := store.(appstore.FastAppStore)
++	enc := json.NewEncoder(os.Stdout)
++	enc.SetEscapeHTML(false)
++	return &rpcServer{
++		store:     store,
++		fastStore: fast,
++		enc:       enc,
++		inflight:  make(map[int64]context.CancelFunc),
++		appCache:  make(map[string]appstore.App),
++	}
++}
++
++func (s *rpcServer) close() {
++	s.inflightMu.Lock()
++	for _, cancel := range s.inflight {
++		cancel()
++	}
++	clear(s.inflight)
++	s.inflightMu.Unlock()
++
++	if s.fastStore != nil {
++		s.fastStore.CloseRuntime()
++	}
++}
++
++func (s *rpcServer) send(resp rpcResponse) {
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	_ = s.enc.Encode(resp)
++}
++
++func (s *rpcServer) run(ctx context.Context) error {
++	scanner := bufio.NewScanner(os.Stdin)
++	// Allow large metadata payloads (e.g. patchIPA with plist + sinfs).
++	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
++
++	var wg sync.WaitGroup
++	defer wg.Wait()
++
++	for scanner.Scan() {
++		if ctx.Err() != nil {
++			break
++		}
++
++		line := strings.TrimSpace(scanner.Text())
++		if line == "" {
++			continue
++		}
++
++		var req rpcRequest
++		if err := json.Unmarshal([]byte(line), &req); err != nil {
++			s.send(rpcResponse{
++				ID:    0,
++				Error: &rpcError{Code: "invalid_json", Message: err.Error()},
++			})
++			continue
++		}
++
++		if req.Method == "cancel" {
++			var p struct {
++				TargetID int64 `json:"targetId"`
++			}
++			_ = json.Unmarshal(req.Params, &p)
++			s.inflightMu.Lock()
++			if cancel, ok := s.inflight[p.TargetID]; ok {
++				cancel()
++			}
++			s.inflightMu.Unlock()
++			s.send(rpcResponse{ID: req.ID, Result: map[string]bool{"ok": true}})
++			continue
++		}
++
++		reqCtx, cancel := context.WithCancel(ctx)
++		s.inflightMu.Lock()
++		s.inflight[req.ID] = cancel
++		s.inflightMu.Unlock()
++
++		wg.Add(1)
++		go func(r rpcRequest, c context.Context, cf context.CancelFunc) {
++			defer wg.Done()
++			defer func() {
++				cf()
++				s.inflightMu.Lock()
++				delete(s.inflight, r.ID)
++				s.inflightMu.Unlock()
++			}()
++
++			res, err := s.dispatch(c, r.Method, r.Params)
++			if err != nil {
++				s.send(rpcResponse{ID: r.ID, Error: classifyRPCError(err)})
++				return
++			}
++			s.send(rpcResponse{ID: r.ID, Result: res})
++		}(req, reqCtx, cancel)
++	}
++
++	return scanner.Err()
++}
++
++func classifyRPCError(err error) *rpcError {
++	code := "error"
++	switch {
++	case errors.Is(err, context.Canceled):
++		code = "cancelled"
++	case errors.Is(err, context.DeadlineExceeded):
++		code = "timeout"
++	case errors.Is(err, appstore.ErrPasswordTokenExpired):
++		code = "auth_expired"
++	case errors.Is(err, appstore.ErrLicenseRequired):
++		code = "license_required"
++	case errors.Is(err, appstore.ErrAppNotFound):
++		code = "not_found"
++	case errors.Is(err, appstore.ErrAuthCodeRequired):
++		code = "requires_2fa"
++	}
++	return &rpcError{Code: code, Message: err.Error()}
++}
++
++func (s *rpcServer) getAccount() (appstore.Account, error) {
++	s.cacheMu.Lock()
++	if s.account != nil {
++		acc := *s.account
++		s.cacheMu.Unlock()
++		return acc, nil
++	}
++	s.cacheMu.Unlock()
++
++	info, err := s.store.AccountInfo()
++	if err != nil {
++		return appstore.Account{}, err
++	}
++
++	s.cacheMu.Lock()
++	acc := info.Account
++	s.account = &acc
++	s.cacheMu.Unlock()
++	return acc, nil
++}
++
++func (s *rpcServer) clearAccountCache() {
++	s.cacheMu.Lock()
++	s.account = nil
++	s.cacheMu.Unlock()
++}
++
++func (s *rpcServer) resolveApp(acc appstore.Account, bundleID string, appID int64) (appstore.App, error) {
++	if appID > 0 && bundleID != "" {
++		return appstore.App{ID: appID, BundleID: bundleID}, nil
++	}
++
++	key := acc.StoreFront + "|" + bundleID
++	s.cacheMu.Lock()
++	if cached, ok := s.appCache[key]; ok {
++		s.cacheMu.Unlock()
++		return cached, nil
++	}
++	s.cacheMu.Unlock()
++
++	out, err := s.store.Lookup(appstore.LookupInput{
++		Account:  acc,
++		BundleID: bundleID,
++		AppID:    appID,
++		Platform: appstore.PlatformIPhone,
++	})
++	if err != nil {
++		return appstore.App{}, err
++	}
++
++	app := out.App
++	if app.BundleID == "" {
++		app.BundleID = bundleID
++	}
++
++	s.cacheMu.Lock()
++	s.appCache[key] = app
++	s.cacheMu.Unlock()
++
++	return app, nil
++}
++
++func (s *rpcServer) withAccount(ctx context.Context, op func(appstore.Account) (interface{}, error)) (interface{}, error) {
++	acc, err := s.getAccount()
++	if err != nil {
++		return nil, err
++	}
++
++	res, err := op(acc)
++	if !errors.Is(err, appstore.ErrPasswordTokenExpired) {
++		return res, err
++	}
++
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++
++	// Attempt one silent re-login if credentials exist, serialized so concurrent
++	// requests don't stampede Apple's auth endpoint.
++	s.refreshOnce.Lock()
++	refreshed, loginErr := s.store.Login(appstore.LoginInput{
++		Email:    acc.Email,
++		Password: acc.Password,
++	})
++	if loginErr == nil {
++		s.cacheMu.Lock()
++		newAcc := refreshed.Account
++		s.account = &newAcc
++		s.cacheMu.Unlock()
++	} else {
++		s.clearAccountCache()
++	}
++	s.refreshOnce.Unlock()
++
++	if loginErr != nil {
++		return nil, appstore.ErrPasswordTokenExpired
++	}
++
++	return op(refreshed.Account)
++}
++
++func (s *rpcServer) dispatch(ctx context.Context, method string, raw json.RawMessage) (interface{}, error) {
++	switch method {
++	case "ping":
++		return map[string]interface{}{"ok": true, "version": version}, nil
++
++	case "warmup":
++		if s.fastStore == nil {
++			return map[string]bool{"ok": true}, nil
++		}
++		if err := s.fastStore.Warmup(ctx); err != nil {
++			return nil, err
++		}
++		return map[string]bool{"ok": true}, nil
++
++	case "auth.info":
++		acc, err := s.getAccount()
++		if err != nil {
++			return map[string]interface{}{"authenticated": false}, nil
++		}
++		return map[string]interface{}{
++			"authenticated": true,
++			"name":          acc.Name,
++			"email":         acc.Email,
++			"storeFront":    acc.StoreFront,
++		}, nil
++
++	case "auth.login":
++		var p struct {
++			Email    string `json:"email"`
++			Password string `json:"password"`
++			AuthCode string `json:"authCode"`
++		}
++		if err := json.Unmarshal(raw, &p); err != nil {
++			return nil, err
++		}
++		out, err := s.store.Login(appstore.LoginInput{
++			Email:    p.Email,
++			Password: p.Password,
++			AuthCode: p.AuthCode,
++		})
++		if err != nil {
++			return nil, err
++		}
++		s.cacheMu.Lock()
++		acc := out.Account
++		s.account = &acc
++		s.cacheMu.Unlock()
++		return map[string]interface{}{
++			"authenticated": true,
++			"name":          out.Account.Name,
++			"email":         out.Account.Email,
++		}, nil
++
++	case "auth.revoke":
++		err := s.store.Revoke()
++		s.clearAccountCache()
++		if err != nil {
++			return nil, err
++		}
++		return map[string]bool{"ok": true}, nil
++
++	case "store.purchase":
++		var p struct {
++			BundleID string `json:"bundleId"`
++			AppID    int64  `json:"appId"`
++		}
++		if err := json.Unmarshal(raw, &p); err != nil {
++			return nil, err
++		}
++		return s.withAccount(ctx, func(acc appstore.Account) (interface{}, error) {
++			app, err := s.resolveApp(acc, p.BundleID, p.AppID)
++			if err != nil {
++				return nil, err
++			}
++			err = s.store.Purchase(appstore.PurchaseInput{Account: acc, App: app, Platform: appstore.PlatformIPhone})
++			if err != nil && !errors.Is(err, appstore.ErrLicenseAlreadyExists) {
++				return nil, err
++			}
++			return map[string]interface{}{"ok": true, "appId": app.ID}, nil
++		})
++
++	case "store.listVersions":
++		var p struct {
++			BundleID     string `json:"bundleId"`
++			AppID        int64  `json:"appId"`
++			AutoPurchase bool   `json:"autoPurchase"`
++		}
++		if err := json.Unmarshal(raw, &p); err != nil {
++			return nil, err
++		}
++		return s.withAccount(ctx, func(acc appstore.Account) (interface{}, error) {
++			app, err := s.resolveApp(acc, p.BundleID, p.AppID)
++			if err != nil {
++				return nil, err
++			}
++			out, err := s.store.ListVersions(appstore.ListVersionsInput{
++				Context:  ctx,
++				Account:  acc,
++				App:      app,
++				Platform: appstore.PlatformIPhone,
++			})
++			if errors.Is(err, appstore.ErrLicenseRequired) && p.AutoPurchase {
++				if pErr := s.store.Purchase(appstore.PurchaseInput{Account: acc, App: app, Platform: appstore.PlatformIPhone}); pErr != nil && !errors.Is(pErr, appstore.ErrLicenseAlreadyExists) {
++					return nil, pErr
++				}
++				out, err = s.store.ListVersions(appstore.ListVersionsInput{
++					Context:  ctx,
++					Account:  acc,
++					App:      app,
++					Platform: appstore.PlatformIPhone,
++				})
++			}
++			if err != nil {
++				return nil, err
++			}
++			return map[string]interface{}{
++				"appId":                      app.ID,
++				"bundleId":                   app.BundleID,
++				"externalVersionIdentifiers": out.ExternalVersionIdentifiers,
++				"latestExternalVersionId":    out.LatestExternalVersionID,
++			}, nil
++		})
++
++	case "store.getVersionMetadata":
++		var p struct {
++			BundleID  string `json:"bundleId"`
++			AppID     int64  `json:"appId"`
++			VersionID string `json:"versionId"`
++		}
++		if err := json.Unmarshal(raw, &p); err != nil {
++			return nil, err
++		}
++		return s.withAccount(ctx, func(acc appstore.Account) (interface{}, error) {
++			app, err := s.resolveApp(acc, p.BundleID, p.AppID)
++			if err != nil {
++				return nil, err
++			}
++			out, err := s.store.GetVersionMetadata(appstore.GetVersionMetadataInput{
++				Context:   ctx,
++				Account:   acc,
++				App:       app,
++				VersionID: p.VersionID,
++				Platform:  appstore.PlatformIPhone,
++			})
++			if err != nil {
++				return nil, err
++			}
++			releaseDate := ""
++			if !out.ReleaseDate.IsZero() {
++				releaseDate = out.ReleaseDate.UTC().Format(time.RFC3339)
++			}
++			return map[string]interface{}{
++				"appId":          app.ID,
++				"versionId":      p.VersionID,
++				"displayVersion": out.DisplayVersion,
++				"releaseDate":    releaseDate,
++			}, nil
++		})
++
++	case "store.getDownloadInfo":
++		if s.fastStore == nil {
++			return nil, errors.New("fast store unsupported")
++		}
++		var p struct {
++			BundleID     string `json:"bundleId"`
++			AppID        int64  `json:"appId"`
++			VersionID    string `json:"versionId"`
++			AutoPurchase bool   `json:"autoPurchase"`
++		}
++		if err := json.Unmarshal(raw, &p); err != nil {
++			return nil, err
++		}
++		return s.withAccount(ctx, func(acc appstore.Account) (interface{}, error) {
++			app, err := s.resolveApp(acc, p.BundleID, p.AppID)
++			if err != nil {
++				return nil, err
++			}
++			out, err := s.fastStore.GetDownloadInfo(appstore.GetDownloadInfoInput{
++				Context:           ctx,
++				Account:           acc,
++				App:               app,
++				ExternalVersionID: p.VersionID,
++				Platform:          appstore.PlatformIPhone,
++			})
++			if errors.Is(err, appstore.ErrLicenseRequired) && p.AutoPurchase {
++				if pErr := s.store.Purchase(appstore.PurchaseInput{Account: acc, App: app, Platform: appstore.PlatformIPhone}); pErr != nil && !errors.Is(pErr, appstore.ErrLicenseAlreadyExists) {
++					return nil, pErr
++				}
++				out, err = s.fastStore.GetDownloadInfo(appstore.GetDownloadInfoInput{
++					Context:           ctx,
++					Account:           acc,
++					App:               app,
++					ExternalVersionID: p.VersionID,
++					Platform:          appstore.PlatformIPhone,
++				})
++			}
++			if err != nil {
++				return nil, err
++			}
++			return out, nil
++		})
++
++	case "store.patchIPA":
++		if s.fastStore == nil {
++			return nil, errors.New("fast store unsupported")
++		}
++		var p struct {
++			SourcePath       string              `json:"sourcePath"`
++			DestinationPath  string              `json:"destinationPath"`
++			ArtworkURL       string              `json:"artworkUrl"`
++			AccountEmail     string              `json:"accountEmail"`
++			MetadataPlistB64 string              `json:"metadataPlistBase64"`
++			Sinfs            []appstore.SinfData `json:"sinfs"`
++			Platform         appstore.Platform   `json:"platform"`
++		}
++		if err := json.Unmarshal(raw, &p); err != nil {
++			return nil, err
++		}
++		if err := s.fastStore.PatchIPA(appstore.PatchIPAInput{
++			Context:          ctx,
++			SourcePath:       p.SourcePath,
++			DestinationPath:  p.DestinationPath,
++			ArtworkURL:       p.ArtworkURL,
++			AccountEmail:     p.AccountEmail,
++			MetadataPlistB64: p.MetadataPlistB64,
++			Sinfs:            p.Sinfs,
++			Platform:         p.Platform,
++		}); err != nil {
++			return nil, err
++		}
++		return map[string]interface{}{"ok": true, "path": p.DestinationPath}, nil
++
++	default:
++		return nil, fmt.Errorf("unknown rpc method: %s", method)
++	}
++}
+diff --git a/internal/store/backend.go b/internal/store/backend.go
+index 646ebe3..4ec6d6d 100644
+--- a/internal/store/backend.go
++++ b/internal/store/backend.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/majd/ipatool/v2/internal/store/emulator"
+ 	"github.com/majd/ipatool/v2/internal/store/profile"
+ 	apphttp "github.com/majd/ipatool/v2/pkg/http"
++	"howett.net/plist"
+ )
+ 
+ type Backend struct {
+@@ -57,7 +58,21 @@ func (e *executor) Send(request apphttp.Request, body []byte) (*http.Response, e
+ 		ctx = context.Background()
+ 	}
+ 
+-	if e.operation == "bag-direct" {
++	if e.operation == "bag-direct" || e.operation == "direct" {
++		if len(body) == 0 {
++			if payload, ok := request.Payload.(*apphttp.XMLPayload); ok {
++				content := payload.Content
++				if content == nil {
++					content = map[string]any{}
++				}
++				encoded, encErr := plist.Marshal(content, plist.XMLFormat)
++				if encErr != nil {
++					return nil, fmt.Errorf("encode direct XML plist: %w", encErr)
++				}
++				body = encoded
++			}
++		}
++
+ 		direct, err := http.NewRequestWithContext(ctx, request.Method, request.URL, bytes.NewReader(body))
+ 		if err != nil {
+ 			return nil, fmt.Errorf("create Store request: %w", err)
+@@ -71,7 +86,35 @@ func (e *executor) Send(request apphttp.Request, body []byte) (*http.Response, e
+ 			direct.Header.Set("User-Agent", apphttp.DefaultUserAgent)
+ 		}
+ 
+-		return e.backend.requestTransport(emulator.Request{Operation: "authenticate", Timeout: request.Timeout})(direct)
++		op := "direct"
++		if e.operation == "bag-direct" {
++			op = "authenticate"
++		}
++
++		response, err := e.backend.requestTransport(emulator.Request{Operation: op, Timeout: request.Timeout})(direct)
++		if err != nil {
++			return nil, err
++		}
++
++		if strings.EqualFold(response.Header.Get("Content-Encoding"), "gzip") {
++			reader, gErr := gzip.NewReader(response.Body)
++			if gErr != nil {
++				_ = response.Body.Close()
++				return nil, errors.New("invalid compressed Store response")
++			}
++			data, rErr := io.ReadAll(io.LimitReader(reader, (32<<20)+1))
++			_ = reader.Close()
++			_ = response.Body.Close()
++			if rErr != nil {
++				return nil, fmt.Errorf("read compressed Store response: %w", rErr)
++			}
++			response.Body = io.NopCloser(bytes.NewReader(data))
++			response.Header.Del("Content-Encoding")
++			response.Header.Del("Content-Length")
++			response.ContentLength = int64(len(data))
++		}
++
++		return response, nil
+ 	}
+ 
+ 	input := emulator.Request{URL: request.URL, Method: request.Method, Operation: e.operation, Format: string(request.ResponseFormat), Timeout: request.Timeout, Body: body, Headers: make(http.Header), NoRedirects: request.NoRedirects, Raw: request.ResponseFormat == apphttp.ResponseFormatRaw}
+@@ -102,6 +145,13 @@ func (e *executor) Do(request *http.Request) (*http.Response, error) {
+ 		return e.backend.requestTransport(emulator.Request{Operation: "authenticate"})(request)
+ 	}
+ 
++	if e.operation == "direct-stream" {
++		if request.Header.Get("User-Agent") == "" {
++			request.Header.Set("User-Agent", apphttp.DefaultUserAgent)
++		}
++		return e.backend.requestTransport(emulator.Request{Operation: "direct-stream", Stream: true})(request)
++	}
++
+ 	var body []byte
+ 
+ 	var err error
+diff --git a/internal/storeauth/store_amd.go b/internal/storeauth/store_amd.go
+index 1db66bc..88692e2 100644
+--- a/internal/storeauth/store_amd.go
++++ b/internal/storeauth/store_amd.go
+@@ -1,10 +1,12 @@
+ package storeauth
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"sync"
+ 
+ 	"github.com/majd/ipatool/v2/internal/sap/assets"
+ 	"github.com/majd/ipatool/v2/internal/sap/machine"
+@@ -12,8 +14,52 @@ import (
+ 	"github.com/majd/ipatool/v2/internal/store/profile"
+ )
+ 
++// persistentAMD keeps the heavyweight ModernADI (4 Unicorn VMs) and
++// AppleMediaServices emulator warm across requests in a long-lived process.
++type persistentAMD struct {
++	mu           sync.Mutex
++	identifier   []byte
++	provisioning []byte
++	adi          *machine.ModernADI
++	framework    *emulator.Runtime
++	fwUses       int
++}
++
++const maxFrameworkReuses = 100
++
++var sharedAMD persistentAMD
++
++// ClosePersistentAMD releases any cached Unicorn VMs owned by StoreAMDHeaders.
++func ClosePersistentAMD() {
++	sharedAMD.mu.Lock()
++	defer sharedAMD.mu.Unlock()
++	sharedAMD.resetLocked()
++}
++
++func (p *persistentAMD) resetLocked() {
++	if p.framework != nil {
++		_ = p.framework.Close()
++		p.framework = nil
++	}
++	if p.adi != nil {
++		_ = p.adi.Close()
++		p.adi = nil
++	}
++	p.identifier = nil
++	p.provisioning = nil
++	p.fwUses = 0
++}
++
++func (p *persistentAMD) resetFrameworkLocked() {
++	if p.framework != nil {
++		_ = p.framework.Close()
++		p.framework = nil
++	}
++	p.fwUses = 0
++}
++
+ // StoreAMDHeaders executes AppleMediaServices' type-2 anisette flow and its
+-// com.apple.adid dependency entirely inside the pinned Unicorn runtimes.
++// com.apple.adid dependency inside cached pinned Unicorn runtimes.
+ func StoreAMDHeaders(ctx context.Context, encoded []byte, endpoint string, hardwareID []byte) (map[string]string, []byte, error) {
+ 	if ctx == nil {
+ 		return nil, nil, errors.New("store AMD context is nil")
+@@ -28,45 +74,66 @@ func StoreAMDHeaders(ctx context.Context, encoded []byte, endpoint string, hardw
+ 		return nil, nil, errors.New("store AMD state is not provisioned; run 'ipatool auth login' to authenticate")
+ 	}
+ 
++	sharedAMD.mu.Lock()
++	defer sharedAMD.mu.Unlock()
++
+ 	bundle, err := assets.Load(ctx)
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("load Store AMD assets: %w", err)
+ 	}
+ 
+-	adi, err := machine.OpenModernADI(ctx, bundle, state.Identifier, state.Provisioning)
+-	if err != nil {
+-		return nil, nil, fmt.Errorf("open Store AMD service: %w", err)
+-	}
+-
+-	defer func() { _ = adi.Close() }()
+-
+ 	prepared, err := profile.Load(ctx)
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("load Store AMD framework profile: %w", err)
+ 	}
+ 
+-	framework, err := emulator.Open(ctx, bundle.AppleMediaServices, prepared)
+-	if err != nil {
+-		return nil, nil, fmt.Errorf("open Store AMD framework: %w", err)
++	// Reuse ModernADI when the host identifier and provisioning state match.
++	if sharedAMD.adi == nil || !bytes.Equal(sharedAMD.identifier, state.Identifier) || !bytes.Equal(sharedAMD.provisioning, state.Provisioning) {
++		sharedAMD.resetLocked()
++		adi, openErr := machine.OpenModernADI(ctx, bundle, state.Identifier, state.Provisioning)
++		if openErr != nil {
++			return nil, nil, fmt.Errorf("open Store AMD service: %w", openErr)
++		}
++		sharedAMD.adi = adi
++		sharedAMD.identifier = append([]byte(nil), state.Identifier...)
++		sharedAMD.provisioning = append([]byte(nil), state.Provisioning...)
+ 	}
+ 
+-	defer func() { _ = framework.Close() }()
+-
+-	headers, err := framework.StoreAMDHeaders(endpoint, hardwareID, func(service string, request []byte) ([]byte, error) {
+-		if service != "com.apple.adid" {
+-			return nil, fmt.Errorf("unsupported Store AMD XPC service %s", service)
++	runHeaders := func() (map[string]string, error) {
++		if sharedAMD.framework == nil || sharedAMD.fwUses >= maxFrameworkReuses {
++			sharedAMD.resetFrameworkLocked()
++			fw, openErr := emulator.Open(ctx, bundle.AppleMediaServices, prepared)
++			if openErr != nil {
++				return nil, fmt.Errorf("open Store AMD framework: %w", openErr)
++			}
++			sharedAMD.framework = fw
++			sharedAMD.fwUses = 0
+ 		}
++		sharedAMD.fwUses++
++		return sharedAMD.framework.StoreAMDHeaders(endpoint, hardwareID, func(service string, request []byte) ([]byte, error) {
++			if service != "com.apple.adid" {
++				return nil, fmt.Errorf("unsupported Store AMD XPC service %s", service)
++			}
++			return sharedAMD.adi.ExchangeXPC(request)
++		})
++	}
+ 
+-		return adi.ExchangeXPC(request)
+-	})
++	headers, err := runHeaders()
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("run Store AMD framework: %w", err)
++		// Retry once with a fresh emulator runtime in case guest heap/state degraded.
++		sharedAMD.resetFrameworkLocked()
++		headers, err = runHeaders()
++		if err != nil {
++			sharedAMD.resetLocked()
++			return nil, nil, fmt.Errorf("run Store AMD framework: %w", err)
++		}
+ 	}
+ 
+-	state.Provisioning, err = adi.State()
++	state.Provisioning, err = sharedAMD.adi.State()
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("persist Store AMD state: %w", err)
+ 	}
++	sharedAMD.provisioning = append([]byte(nil), state.Provisioning...)
+ 
+ 	updated, err := json.Marshal(state)
+ 	if err != nil {
+diff --git a/pkg/appstore/appstore.go b/pkg/appstore/appstore.go
+index 4ed7dc7..2cbf6c8 100644
+--- a/pkg/appstore/appstore.go
++++ b/pkg/appstore/appstore.go
+@@ -58,6 +58,8 @@ type appstore struct {
+ 	storefrontCountryCodes map[string]string
+ 	storefrontListLoaded   bool
+ 	bagClient              http.Client[bagResult]
++	bagMu                  sync.Mutex
++	bagCache               map[string]cachedURLBag
+ 	ownedAppsClient        http.Client[[]byte]
+ 	httpClient             http.Client[interface{}]
+ 	macDecrypterFactory    macPackageDecrypterFactory
+@@ -102,17 +104,17 @@ func NewAppStore(args Args) AppStore {
+ 	return &appstore{
+ 		keychain:            args.Keychain,
+ 		loginClient:         http.NewClient[loginResult](http.Args{CookieJar: args.CookieJar, Authentication: true, Executor: backend.Client("authenticate")}),
+-		searchClient:        http.NewClient[searchResult](clientArgs),
++		searchClient:        http.NewClient[searchResult](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("direct")}),
+ 		purchaseClient:      http.NewClient[purchaseResult](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("purchase")}),
+ 		termsClient:         http.NewClient[termsResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("request")}),
+-		downloadClient:      http.NewClient[downloadResult](clientArgs),
++		downloadClient:      http.NewClient[downloadResult](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("direct")}),
+ 		kbsyncGenerator:     defaultKBSyncGenerator,
+ 		platformClient:      http.NewClient[platformVersionLookupResult](clientArgs),
+ 		storefrontClient:    http.NewClient[[]byte](clientArgs),
+ 		storefrontBagClient: http.NewClient[storefrontBagResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("bag-direct")}),
+ 		bagClient:           http.NewClient[bagResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("bag-direct")}),
+ 		ownedAppsClient:     http.NewClient[[]byte](clientArgs),
+-		httpClient:          http.NewClient[interface{}](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("transfer")}),
++		httpClient:          http.NewClient[interface{}](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("direct-stream")}),
+ 		macDecrypterFactory: defaultMacPackageDecrypterFactory,
+ 		actionSignerFactory: actionSignerFactory,
+ 		authRetrySleep:      time.Sleep,
+diff --git a/pkg/appstore/appstore_amd.go b/pkg/appstore/appstore_amd.go
+index 3e87b8a..26c0d63 100644
+--- a/pkg/appstore/appstore_amd.go
++++ b/pkg/appstore/appstore_amd.go
+@@ -1,6 +1,7 @@
+ package appstore
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -39,12 +40,13 @@ func (t *appstore) storeAMDProof(ctx context.Context, endpoint string, hardwareI
+ 		return nil, errors.New("keychain is not configured")
+ 	}
+ 
+-	if err = t.keychain.Set(anisetteKeychainKey, state); err != nil {
+-		return nil, fmt.Errorf("save Store AMD state: %w", err)
++	if !bytes.Equal(state, t.anisetteState) {
++		if err = t.keychain.Set(anisetteKeychainKey, state); err != nil {
++			return nil, fmt.Errorf("save Store AMD state: %w", err)
++		}
++		t.anisetteState = state
+ 	}
+ 
+-	t.anisetteState = state
+-
+ 	return proof, nil
+ }
+ 
+diff --git a/pkg/appstore/appstore_bag.go b/pkg/appstore/appstore_bag.go
+index 735b9e1..38f539d 100644
+--- a/pkg/appstore/appstore_bag.go
++++ b/pkg/appstore/appstore_bag.go
+@@ -7,10 +7,18 @@ import (
+ 	"net/url"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/majd/ipatool/v2/pkg/http"
+ )
+ 
++type cachedURLBag struct {
++	bag       urlBag
++	fetchedAt time.Time
++}
++
++const urlBagCacheTTL = 30 * time.Minute
++
+ type BagInput struct{}
+ 
+ type BagOutput struct {
+@@ -72,6 +80,13 @@ func (t *appstore) bag(guid string) (BagOutput, error) {
+ 
+ // Service endpoint discovery does not require the authentication-specific SAP configuration.
+ func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
++	t.bagMu.Lock()
++	if entry, ok := t.bagCache[guid]; ok && time.Since(entry.fetchedAt) < urlBagCacheTTL {
++		t.bagMu.Unlock()
++		return entry.bag, nil
++	}
++	t.bagMu.Unlock()
++
+ 	res, err := t.bagClient.Send(t.bagRequest(guid))
+ 	if err != nil {
+ 		return urlBag{}, fmt.Errorf("failed to send http request: %w", err)
+@@ -90,24 +105,31 @@ func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
+ 		bag.TermsCheckEndpoint = res.Data.TermsCheckEndpoint
+ 	}
+ 
+-	if bag.AuthEndpoint != "" || bag.EntDownloadEndpoint != "" ||
+-		bag.RedownloadEndpoint != "" || bag.UpdateEndpoint != "" ||
+-		bag.SAPSetupEndpoint != "" || bag.SAPSetupCertEndpoint != "" ||
+-		bag.SAPVersion != "" {
+-		return bag, nil
+-	}
+-
+-	return urlBag{
+-		AuthEndpoint:         res.Data.AuthEndpoint,
+-		EntDownloadEndpoint:  res.Data.EntDownloadEndpoint,
+-		RedownloadEndpoint:   res.Data.RedownloadEndpoint,
+-		UpdateEndpoint:       res.Data.UpdateEndpoint,
+-		SAPSetupEndpoint:     res.Data.SAPSetupEndpoint,
+-		SAPSetupCertEndpoint: res.Data.SAPSetupCertEndpoint,
+-		SAPVersion:           res.Data.SAPVersion,
+-		TermsInfoEndpoint:    bag.TermsInfoEndpoint,
+-		TermsCheckEndpoint:   bag.TermsCheckEndpoint,
+-	}, nil
++	if bag.AuthEndpoint == "" && bag.EntDownloadEndpoint == "" &&
++		bag.RedownloadEndpoint == "" && bag.UpdateEndpoint == "" &&
++		bag.SAPSetupEndpoint == "" && bag.SAPSetupCertEndpoint == "" &&
++		bag.SAPVersion == "" {
++		bag = urlBag{
++			AuthEndpoint:         res.Data.AuthEndpoint,
++			EntDownloadEndpoint:  res.Data.EntDownloadEndpoint,
++			RedownloadEndpoint:   res.Data.RedownloadEndpoint,
++			UpdateEndpoint:       res.Data.UpdateEndpoint,
++			SAPSetupEndpoint:     res.Data.SAPSetupEndpoint,
++			SAPSetupCertEndpoint: res.Data.SAPSetupCertEndpoint,
++			SAPVersion:           res.Data.SAPVersion,
++			TermsInfoEndpoint:    bag.TermsInfoEndpoint,
++			TermsCheckEndpoint:   bag.TermsCheckEndpoint,
++		}
++	}
++
++	t.bagMu.Lock()
++	if t.bagCache == nil {
++		t.bagCache = make(map[string]cachedURLBag)
++	}
++	t.bagCache[guid] = cachedURLBag{bag: bag, fetchedAt: time.Now()}
++	t.bagMu.Unlock()
++
++	return bag, nil
+ }
+ 
+ type bagResult struct {
+diff --git a/pkg/appstore/appstore_fast.go b/pkg/appstore/appstore_fast.go
+new file mode 100644
+index 0000000..e57568a
+--- /dev/null
++++ b/pkg/appstore/appstore_fast.go
+@@ -0,0 +1,306 @@
++package appstore
++
++import (
++	"archive/zip"
++	"context"
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"os"
++	"strings"
++
++	"github.com/majd/ipatool/v2/internal/sap/assets"
++	"github.com/majd/ipatool/v2/internal/store/profile"
++	"github.com/majd/ipatool/v2/internal/storeauth"
++	"howett.net/plist"
++)
++
++// FastAppStore exposes high-throughput operations for long-lived daemon clients
++// (AppDowngrader) without changing the upstream AppStore interface.
++type FastAppStore interface {
++	AppStore
++	Warmup(ctx context.Context) error
++	GetDownloadInfo(input GetDownloadInfoInput) (GetDownloadInfoOutput, error)
++	PatchIPA(input PatchIPAInput) error
++	CloseRuntime()
++}
++
++type GetDownloadInfoInput struct {
++	Context           context.Context
++	Account           Account
++	App               App
++	ExternalVersionID string
++	Platform          Platform
++}
++
++type SinfData struct {
++	ID         int64  `json:"id"`
++	DataBase64 string `json:"dataBase64"`
++}
++
++type GetDownloadInfoOutput struct {
++	URL              string     `json:"url"`
++	ArtworkURL       string     `json:"artworkUrl,omitempty"`
++	HashMD5          string     `json:"md5,omitempty"`
++	Version          string     `json:"version"`
++	Platform         Platform   `json:"platform"`
++	AccountEmail     string     `json:"accountEmail"`
++	MetadataPlistB64 string     `json:"metadataPlistBase64"`
++	Sinfs            []SinfData `json:"sinfs"`
++}
++
++type PatchIPAInput struct {
++	Context          context.Context
++	SourcePath       string
++	DestinationPath  string
++	ArtworkURL       string
++	AccountEmail     string
++	MetadataPlistB64 string
++	Sinfs            []SinfData
++	Platform         Platform
++}
++
++func (t *appstore) CloseRuntime() {
++	storeauth.ClosePersistentAMD()
++	if t.authBackend != nil {
++		t.authBackend.CloseIdleConnections()
++	}
++}
++
++func (t *appstore) Warmup(ctx context.Context) error {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++
++	if _, err := assets.Load(ctx); err != nil {
++		return err
++	}
++
++	if _, err := profile.Load(ctx); err != nil {
++		return err
++	}
++
++	macAddr, err := t.machine.MacAddress()
++	if err == nil {
++		guid := strings.ReplaceAll(strings.ToUpper(macAddr), ":", "")
++		if bag, bagErr := t.fetchURLBag(guid); bagErr == nil && bag.EntDownloadEndpoint != "" {
++			if hardwareID, decErr := hex.DecodeString(guid); decErr == nil && len(hardwareID) == 6 {
++				_, _ = t.storeAMDProof(ctx, bag.EntDownloadEndpoint+"?guid="+guid, hardwareID)
++			}
++		}
++	}
++
++	return nil
++}
++
++func (t *appstore) GetDownloadInfo(input GetDownloadInfoInput) (GetDownloadInfoOutput, error) {
++	platform := input.Platform
++	if platform == "" {
++		platform = PlatformIPhone
++	}
++
++	macAddr, err := t.machine.MacAddress()
++	if err != nil {
++		return GetDownloadInfoOutput{}, fmt.Errorf("failed to get mac address: %w", err)
++	}
++
++	guid := strings.ReplaceAll(strings.ToUpper(macAddr), ":", "")
++
++	res, resolvedPlatform, err := t.sendDownloadProduct(input.Context, input.Account, input.App, guid, input.ExternalVersionID, platform)
++	if err != nil {
++		return GetDownloadInfoOutput{}, err
++	}
++
++	if res.Data.FailureType == FailureTypePasswordTokenExpired ||
++		res.Data.FailureType == FailureTypeSignInRequired ||
++		res.Data.FailureType == FailureTypeDeviceVerificationFailed ||
++		res.Data.FailureType == FailureTypeLicenseAlreadyExists {
++		return GetDownloadInfoOutput{}, ErrPasswordTokenExpired
++	}
++
++	if res.Data.FailureType == FailureTypeLicenseNotFound {
++		return GetDownloadInfoOutput{}, ErrLicenseRequired
++	}
++
++	if res.Data.CustomerMessage != "" && (res.Data.FailureType != "" || len(res.Data.Items) == 0) {
++		return GetDownloadInfoOutput{}, NewErrorWithMetadata(fmt.Errorf("received error: %s", res.Data.CustomerMessage), res)
++	}
++
++	if res.Data.FailureType != "" {
++		return GetDownloadInfoOutput{}, NewErrorWithMetadata(fmt.Errorf("received error: %s", res.Data.FailureType), res)
++	}
++
++	if len(res.Data.Items) == 0 {
++		return GetDownloadInfoOutput{}, NewErrorWithMetadata(errors.New("invalid response"), res)
++	}
++
++	item := res.Data.Items[0]
++	if item.URL == "" {
++		return GetDownloadInfoOutput{}, errors.New("download response has no package URL")
++	}
++
++	version := "unknown"
++	if itemVersion, ok := item.Metadata["bundleShortVersionString"]; ok {
++		version = fmt.Sprintf("%v", itemVersion)
++	}
++
++	metadataCopy := make(map[string]interface{}, len(item.Metadata)+2)
++	for k, v := range item.Metadata {
++		metadataCopy[k] = v
++	}
++	metadataCopy["apple-id"] = input.Account.Email
++	metadataCopy["userName"] = input.Account.Email
++
++	metadataPlist, err := plist.Marshal(metadataCopy, plist.BinaryFormat)
++	if err != nil {
++		return GetDownloadInfoOutput{}, fmt.Errorf("marshal item metadata: %w", err)
++	}
++
++	sinfs := make([]SinfData, 0, len(item.Sinfs))
++	for _, s := range item.Sinfs {
++		sinfs = append(sinfs, SinfData{
++			ID:         s.ID,
++			DataBase64: base64.StdEncoding.EncodeToString(s.Data),
++		})
++	}
++
++	return GetDownloadInfoOutput{
++		URL:              item.URL,
++		ArtworkURL:       item.ArtworkURL,
++		HashMD5:          item.HashMD5,
++		Version:          version,
++		Platform:         resolvedPlatform,
++		AccountEmail:     input.Account.Email,
++		MetadataPlistB64: base64.StdEncoding.EncodeToString(metadataPlist),
++		Sinfs:            sinfs,
++	}, nil
++}
++
++// PatchIPA validates platform and writes iTunesArtwork, iTunesMetadata.plist,
++// and SC_Info sinfs in a single ZIP rewrite pass (half the disk I/O of
++// applyPatches + ReplicateSinf).
++//
++//nolint:nonamedreturns
++func (t *appstore) PatchIPA(input PatchIPAInput) (err error) {
++	ctx := input.Context
++	if ctx == nil {
++		ctx = context.Background()
++	}
++
++	if input.Platform != "" {
++		if err := t.validatePackagePlatform(input.SourcePath, input.Platform); err != nil {
++			return fmt.Errorf("failed to validate package platform: %w", err)
++		}
++	}
++
++	var artwork []byte
++	var artworkCh chan []byte
++	if input.ArtworkURL != "" {
++		artworkCh = make(chan []byte, 1)
++		go func() {
++			data, aErr := t.downloadArtwork(ctx, input.ArtworkURL)
++			if aErr != nil {
++				artworkCh <- nil
++				return
++			}
++			artworkCh <- data
++		}()
++	}
++
++	metadataBytes, err := base64.StdEncoding.DecodeString(input.MetadataPlistB64)
++	if err != nil {
++		return fmt.Errorf("decode metadata plist: %w", err)
++	}
++
++	sinfs := make([]Sinf, 0, len(input.Sinfs))
++	for _, s := range input.Sinfs {
++		raw, decErr := base64.StdEncoding.DecodeString(s.DataBase64)
++		if decErr != nil {
++			return fmt.Errorf("decode sinf: %w", decErr)
++		}
++		sinfs = append(sinfs, Sinf{ID: s.ID, Data: raw})
++	}
++
++	srcZip, err := zip.OpenReader(input.SourcePath)
++	if err != nil {
++		return fmt.Errorf("failed to open zip reader: %w", err)
++	}
++	defer func() {
++		if closeErr := srcZip.Close(); closeErr != nil {
++			err = joinCleanupError(err, "failed to close zip reader", closeErr)
++		}
++	}()
++
++	dstFile, err := t.os.OpenFile(input.DestinationPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
++	if err != nil {
++		return fmt.Errorf("failed to open destination file: %w", err)
++	}
++	defer func() {
++		if closeErr := dstFile.Close(); closeErr != nil {
++			err = joinCleanupError(err, "failed to close patched file", closeErr)
++		}
++	}()
++
++	dstZip := zip.NewWriter(dstFile)
++	defer func() {
++		if closeErr := dstZip.Close(); closeErr != nil {
++			err = joinCleanupError(err, "failed to close zip writer", closeErr)
++		}
++	}()
++
++	if err := t.replicateZip(srcZip, dstZip, input.SourcePath); err != nil {
++		return fmt.Errorf("failed to replicate zip: %w", err)
++	}
++
++	if artworkCh != nil {
++		artwork = <-artworkCh
++	}
++
++	if len(artwork) > 0 {
++		f, createErr := dstZip.Create("iTunesArtwork")
++		if createErr != nil {
++			return fmt.Errorf("failed to create artwork: %w", createErr)
++		}
++		if _, writeErr := f.Write(artwork); writeErr != nil {
++			return fmt.Errorf("failed to write artwork: %w", writeErr)
++		}
++	}
++
++	if len(metadataBytes) > 0 {
++		f, createErr := dstZip.Create("iTunesMetadata.plist")
++		if createErr != nil {
++			return fmt.Errorf("failed to create metadata: %w", createErr)
++		}
++		if _, writeErr := f.Write(metadataBytes); writeErr != nil {
++			return fmt.Errorf("failed to write metadata: %w", writeErr)
++		}
++	}
++
++	if len(sinfs) > 0 {
++		bundleName, bErr := t.readBundleName(srcZip)
++		if bErr != nil {
++			return fmt.Errorf("failed to read bundle name: %w", bErr)
++		}
++		manifest, mErr := t.readManifestPlist(srcZip)
++		if mErr != nil {
++			return fmt.Errorf("failed to read manifest plist: %w", mErr)
++		}
++		info, iErr := t.readInfoPlist(srcZip)
++		if iErr != nil {
++			return fmt.Errorf("failed to read info plist: %w", iErr)
++		}
++
++		if manifest != nil {
++			if err := t.replicateSinfFromManifest(*manifest, dstZip, sinfs, bundleName); err != nil {
++				return fmt.Errorf("failed to replicate sinf: %w", err)
++			}
++		} else if info != nil {
++			if err := t.replicateSinfFromInfo(*info, dstZip, sinfs, bundleName); err != nil {
++				return fmt.Errorf("failed to replicate sinf: %w", err)
++			}
++		}
++	}
++
++	return nil
++}
+diff --git a/pkg/appstore/appstore_partial_zip.go b/pkg/appstore/appstore_partial_zip.go
+index d688743..9292864 100644
+--- a/pkg/appstore/appstore_partial_zip.go
++++ b/pkg/appstore/appstore_partial_zip.go
+@@ -52,22 +52,29 @@ func newHTTPRangeReaderAt(client apphttp.Client[interface{}], url string) (*http
+ 		return nil, 0, errors.New("url is empty")
+ 	}
+ 
+-	size, err := remoteFileSize(client, url)
++	size, fullBody, err := remoteFileSizeOrBody(client, url)
+ 	if err != nil {
+ 		return nil, 0, fmt.Errorf("failed to read remote file size: %w", err)
+ 	}
+ 
+ 	return &httpRangeReaderAt{
+-		client: client,
+-		url:    url,
+-		size:   size,
++		client:      client,
++		url:         url,
++		size:        size,
++		windowStart: 0,
++		window:      fullBody,
+ 	}, size, nil
+ }
+ 
+ func remoteFileSize(client apphttp.Client[interface{}], url string) (int64, error) {
++	size, _, err := remoteFileSizeOrBody(client, url)
++	return size, err
++}
++
++func remoteFileSizeOrBody(client apphttp.Client[interface{}], url string) (int64, []byte, error) {
+ 	req, err := client.NewRequest("GET", url, nil)
+ 	if err != nil {
+-		return 0, fmt.Errorf("failed to create request: %w", err)
++		return 0, nil, fmt.Errorf("failed to create request: %w", err)
+ 	}
+ 
+ 	req.Header.Set("Accept-Encoding", "identity")
+@@ -75,27 +82,42 @@ func remoteFileSize(client apphttp.Client[interface{}], url string) (int64, erro
+ 
+ 	res, err := client.Do(req)
+ 	if err != nil {
+-		return 0, fmt.Errorf("request failed: %w", err)
++		return 0, nil, fmt.Errorf("request failed: %w", err)
+ 	}
+ 
+ 	if res != nil && res.Body != nil {
+ 		defer res.Body.Close()
+ 	}
+ 
++	// Some Apple CDN edges ignore Range on small IPAs and return 200 OK with the
++	// entire archive. Cache the body immediately so zip.NewReader reads from memory
++	// with zero additional HTTP requests.
++	if res.StatusCode == http.StatusOK {
++		const maxFullBody = 64 << 20
++		body, readErr := io.ReadAll(io.LimitReader(res.Body, maxFullBody+1))
++		if readErr != nil {
++			return 0, nil, fmt.Errorf("failed to read full response body: %w", readErr)
++		}
++		if len(body) > maxFullBody {
++			return 0, nil, errors.New("server ignored range request for oversized file")
++		}
++		return int64(len(body)), body, nil
++	}
++
+ 	if res.StatusCode != http.StatusPartialContent {
+-		return 0, fmt.Errorf("expected partial content response, got status %d", res.StatusCode)
++		return 0, nil, fmt.Errorf("expected partial content response, got status %d", res.StatusCode)
+ 	}
+ 
+ 	start, end, size, err := parseContentRange(res.Header.Get("Content-Range"))
+ 	if err != nil {
+-		return 0, err
++		return 0, nil, err
+ 	}
+ 
+ 	if start != 0 || end != 0 {
+-		return 0, fmt.Errorf("unexpected content range for size probe: bytes %d-%d/%d", start, end, size)
++		return 0, nil, fmt.Errorf("unexpected content range for size probe: bytes %d-%d/%d", start, end, size)
+ 	}
+ 
+-	return size, nil
++	return size, nil, nil
+ }
+ 
+ func parseContentRange(header string) (int64, int64, int64, error) {
+@@ -197,6 +219,18 @@ func (r *httpRangeReaderAt) fetch(start, stop int64) ([]byte, error) {
+ 		defer res.Body.Close()
+ 	}
+ 
++	if res.StatusCode == http.StatusOK {
++		const maxFullBody = 64 << 20
++		body, readErr := io.ReadAll(io.LimitReader(res.Body, maxFullBody+1))
++		if readErr != nil {
++			return nil, fmt.Errorf("failed to read response body: %w", readErr)
++		}
++		if len(body) > maxFullBody || stop >= int64(len(body)) {
++			return nil, fmt.Errorf("unexpected full response length %d for bytes %d-%d", len(body), start, stop)
++		}
++		return body[start : stop+1], nil
++	}
++
+ 	if res.StatusCode != http.StatusPartialContent {
+ 		return nil, fmt.Errorf("expected partial content response, got status %d", res.StatusCode)
+ 	}

@@ -1,0 +1,208 @@
+diff --git a/ios/installationproxy/install_afc.go b/ios/installationproxy/install_afc.go
+new file mode 100644
+index 0000000..fed7d8e
+--- /dev/null
++++ b/ios/installationproxy/install_afc.go
+@@ -0,0 +1,179 @@
++package installationproxy
++
++import (
++	"fmt"
++	"io"
++	"os"
++	"path"
++	"strings"
++	"time"
++
++	ios "github.com/danielpaulus/go-ios/ios"
++	"github.com/danielpaulus/go-ios/ios/afc"
++)
++
++// InstallProgress represents a structured progress update emitted during AFC upload
++// and installation_proxy installation.
++type InstallProgress struct {
++	Phase      string `json:"phase"`
++	Status     string `json:"status,omitempty"`
++	Percent    int    `json:"percent"`
++	BytesSent  int64  `json:"bytesSent,omitempty"`
++	TotalBytes int64  `json:"totalBytes,omitempty"`
++}
++
++// InstallIPAWithAFC uploads the compressed .ipa as a single file over AFC using large
++// 4 MiB chunks (avoiding streaming_zip_conduit's uncompressed per-file expansion) and
++// then installs it via com.apple.mobile.installation_proxy.
++func InstallIPAWithAFC(device ios.DeviceEntry, ipaPath string, onProgress func(InstallProgress)) error {
++	stat, err := os.Stat(ipaPath)
++	if err != nil {
++		return fmt.Errorf("stat ipa: %w", err)
++	}
++	if stat.IsDir() || !strings.HasSuffix(strings.ToLower(ipaPath), ".ipa") {
++		return fmt.Errorf("afc fast install requires an .ipa file")
++	}
++	totalBytes := stat.Size()
++
++	afcClient, err := afc.New(device)
++	if err != nil {
++		return fmt.Errorf("connect afc: %w", err)
++	}
++	defer afcClient.Close()
++
++	_ = afcClient.MkDir("PublicStaging")
++	remotePath := path.Join("PublicStaging", fmt.Sprintf("AppDowngrader_%d.ipa", time.Now().UnixNano()))
++	defer func() {
++		_ = afcClient.Remove(remotePath)
++	}()
++
++	src, err := os.Open(ipaPath)
++	if err != nil {
++		return fmt.Errorf("open ipa: %w", err)
++	}
++	defer src.Close()
++
++	dst, err := afcClient.Open(remotePath, afc.WRITE_ONLY_CREATE_TRUNC)
++	if err != nil {
++		return fmt.Errorf("afc open staging file: %w", err)
++	}
++
++	if onProgress != nil {
++		onProgress(InstallProgress{
++			Phase:      "uploading",
++			Percent:    0,
++			BytesSent:  0,
++			TotalBytes: totalBytes,
++		})
++	}
++
++	// 4 MiB chunks minimize USB/Wi-Fi AFC round-trip overhead.
++	buf := make([]byte, 4*1024*1024)
++	var sent int64
++	lastPct := -1
++
++	for {
++		n, rerr := src.Read(buf)
++		if n > 0 {
++			if _, werr := dst.Write(buf[:n]); werr != nil {
++				_ = dst.Close()
++				return fmt.Errorf("afc write: %w", werr)
++			}
++			sent += int64(n)
++			if onProgress != nil && totalBytes > 0 {
++				pct := int(sent * 100 / totalBytes)
++				if pct > 100 {
++					pct = 100
++				}
++				if pct != lastPct {
++					lastPct = pct
++					onProgress(InstallProgress{
++						Phase:      "uploading",
++						Percent:    pct,
++						BytesSent:  sent,
++						TotalBytes: totalBytes,
++					})
++				}
++			}
++		}
++		if rerr == io.EOF {
++			break
++		}
++		if rerr != nil {
++			_ = dst.Close()
++			return fmt.Errorf("read ipa: %w", rerr)
++		}
++	}
++
++	if err := dst.Close(); err != nil {
++		return fmt.Errorf("afc close staging file: %w", err)
++	}
++
++	// Now trigger native iOS installation_proxy against the staged compressed IPA.
++	instConn, err := New(device)
++	if err != nil {
++		return fmt.Errorf("connect installation_proxy: %w", err)
++	}
++	defer instConn.Close()
++
++	return instConn.Install(remotePath, onProgress)
++}
++
++// Install instructs installation_proxy to install a package previously staged under
++// AFC (e.g. "PublicStaging/foo.ipa") and streams status/percent updates.
++func (c *Connection) Install(packagePath string, onProgress func(InstallProgress)) error {
++	cmd := map[string]interface{}{
++		"Command":       "Install",
++		"PackagePath":   packagePath,
++		"ClientOptions": map[string]interface{}{},
++	}
++	encoded, err := c.plistCodec.Encode(cmd)
++	if err != nil {
++		return fmt.Errorf("encode install command: %w", err)
++	}
++	if err := c.deviceConn.Send(encoded); err != nil {
++		return fmt.Errorf("send install command: %w", err)
++	}
++
++	for {
++		raw, err := c.plistCodec.Decode(c.deviceConn.Reader())
++		if err != nil {
++			return fmt.Errorf("read install status: %w", err)
++		}
++		dict, err := ios.ParsePlist(raw)
++		if err != nil {
++			return fmt.Errorf("parse install status: %w", err)
++		}
++		if errVal, ok := dict["Error"]; ok {
++			desc := fmt.Sprintf("%v", errVal)
++			if detail, ok := dict["ErrorDescription"]; ok {
++				desc = fmt.Sprintf("%s: %v", desc, detail)
++			}
++			return fmt.Errorf("installation failed: %s", desc)
++		}
++
++		status, _ := dict["Status"].(string)
++		pct := 0
++		switch v := dict["PercentComplete"].(type) {
++		case uint64:
++			pct = int(v)
++		case int64:
++			pct = int(v)
++		case int:
++			pct = v
++		case float64:
++			pct = int(v)
++		}
++
++		if status == "Complete" {
++			if onProgress != nil {
++				onProgress(InstallProgress{Phase: "done", Status: "Complete", Percent: 100})
++			}
++			return nil
++		}
++
++		if onProgress != nil && status != "" {
++			onProgress(InstallProgress{Phase: "installing", Status: status, Percent: pct})
++		}
++	}
++}
+diff --git a/main.go b/main.go
+index 4d26f22..451f23c 100644
+--- a/main.go
++++ b/main.go
+@@ -1970,6 +1970,18 @@ func listMountedImages(device ios.DeviceEntry) {
+ func installApp(device ios.DeviceEntry, path string) {
+ 	log.WithFields(
+ 		log.Fields{"appPath": path, "device": device.Properties.SerialNumber}).Info("installing")
++
++	if strings.HasSuffix(strings.ToLower(path), ".ipa") {
++		enc := json.NewEncoder(os.Stdout)
++		err := installationproxy.InstallIPAWithAFC(device, path, func(p installationproxy.InstallProgress) {
++			_ = enc.Encode(p)
++		})
++		if err == nil {
++			return
++		}
++		log.WithError(err).Warn("fast AFC install failed, falling back to zipconduit")
++	}
++
+ 	conn, err := zipconduit.New(device)
+ 	exitIfError("failed connecting to zipconduit, dev image installed?", err)
+ 	err = conn.SendFile(path)

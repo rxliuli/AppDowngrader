@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "app-downgrader-metadata",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "app-downgrader-metadata",
+      "database_id": "1523a0fe-b729-4069-aa87-a857d112f35c"
+    }
+  ]
+}
