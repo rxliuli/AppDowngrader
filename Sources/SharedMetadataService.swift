@@ -8,7 +8,7 @@ import Foundation
 actor SharedMetadataService {
     static let shared = SharedMetadataService()
 
-    private static let defaultBaseURL = "https://app-downgrader-metadata.rxliuli.workers.dev"
+    private static let defaultBaseURL = "https://app-downgrader.rxliuli.com"
 
     private let baseURL: URL?
     private let session: URLSession

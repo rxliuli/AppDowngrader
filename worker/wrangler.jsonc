@@ -3,9 +3,16 @@
   "name": "app-downgrader-metadata",
   "main": "src/index.ts",
   "compatibility_date": "2026-04-01",
+  "workers_dev": true,
   "observability": {
     "enabled": true
   },
+  "routes": [
+    {
+      "pattern": "app-downgrader.rxliuli.com",
+      "custom_domain": true
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
