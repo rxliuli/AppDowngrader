@@ -12,7 +12,7 @@
   "tools": [
     {
       "name": "ipatool",
-      "version": "2.9.0-fast.2",
+      "version": "2.8.2-fast.1",
       "archs": [
         "arm64",
         "x86_64"
@@ -20,7 +20,7 @@
       "source": {
         "type": "git",
         "repo": "https://github.com/majd/ipatool.git",
-        "commit": "3b02b4c55576562f2a55284cda9db9a4411d3067",
+        "commit": "7631460acbec5f9c45cb36cde95f35e060ea7f91",
         "patches": [
           "patches/ipatool/fast-rpc.patch"
         ]

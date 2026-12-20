@@ -183,9 +183,11 @@ enum AppStoreService {
                     + "downloaded is discarded - a retry starts from zero."
             )
         } catch let rpcErr as IPAToolRPC.RPCError {
+            if rpcErr.code == "invalid_2fa" || rpcErr.code == "invalid_credentials" {
+                return .failure(rpcErr.message)
+            }
             if rpcErr.code == "requires_2fa"
-                || rpcErr.message.contains("2FA")
-                || rpcErr.message.contains("auth code")
+                || rpcErr.message.contains("auth code is required")
                 || rpcErr.message.contains("--auth-code") {
                 return .requires2FA
             }

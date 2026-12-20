@@ -25,10 +25,10 @@ index b2aa044..a6fc025 100644
  }
 diff --git a/cmd/rpc.go b/cmd/rpc.go
 new file mode 100644
-index 0000000..558f467
+index 0000000..62072ec
 --- /dev/null
 +++ b/cmd/rpc.go
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,535 @@
 +package cmd
 +
 +import (
@@ -219,6 +219,10 @@ index 0000000..558f467
 +		code = "not_found"
 +	case errors.Is(err, appstore.ErrAuthCodeRequired):
 +		code = "requires_2fa"
++	case errors.Is(err, appstore.ErrInvalidAuthCode):
++		code = "invalid_2fa"
++	case errors.Is(err, appstore.ErrInvalidCredentials):
++		code = "invalid_credentials"
 +	}
 +	return &rpcError{Code: code, Message: err.Error()}
 +}
@@ -561,7 +565,7 @@ index 0000000..558f467
 +	}
 +}
 diff --git a/internal/store/backend.go b/internal/store/backend.go
-index 646ebe3..4ec6d6d 100644
+index 03c9846..917ec67 100644
 --- a/internal/store/backend.go
 +++ b/internal/store/backend.go
 @@ -19,6 +19,7 @@ import (
@@ -571,8 +575,8 @@ index 646ebe3..4ec6d6d 100644
 +	"howett.net/plist"
  )
  
- type Backend struct {
-@@ -57,7 +58,21 @@ func (e *executor) Send(request apphttp.Request, body []byte) (*http.Response, e
+ const maxIdleRuntimes = 4
+@@ -61,7 +62,21 @@ func (e *executor) Send(request apphttp.Request, body []byte) (*http.Response, e
  		ctx = context.Background()
  	}
  
@@ -595,17 +599,12 @@ index 646ebe3..4ec6d6d 100644
  		direct, err := http.NewRequestWithContext(ctx, request.Method, request.URL, bytes.NewReader(body))
  		if err != nil {
  			return nil, fmt.Errorf("create Store request: %w", err)
-@@ -71,7 +86,35 @@ func (e *executor) Send(request apphttp.Request, body []byte) (*http.Response, e
+@@ -75,7 +90,33 @@ func (e *executor) Send(request apphttp.Request, body []byte) (*http.Response, e
  			direct.Header.Set("User-Agent", apphttp.DefaultUserAgent)
  		}
  
--		return e.backend.requestTransport(emulator.Request{Operation: "authenticate", Timeout: request.Timeout})(direct)
-+		op := "direct"
-+		if e.operation == "bag-direct" {
-+			op = "authenticate"
-+		}
-+
-+		response, err := e.backend.requestTransport(emulator.Request{Operation: op, Timeout: request.Timeout})(direct)
+-		return e.backend.requestTransport(emulator.Request{Operation: "bag-direct", Timeout: request.Timeout})(direct)
++		response, err := e.backend.requestTransport(emulator.Request{Operation: e.operation, Timeout: request.Timeout})(direct)
 +		if err != nil {
 +			return nil, err
 +		}
@@ -622,6 +621,9 @@ index 646ebe3..4ec6d6d 100644
 +			if rErr != nil {
 +				return nil, fmt.Errorf("read compressed Store response: %w", rErr)
 +			}
++			if len(data) > 32<<20 {
++				return nil, errors.New("store response exceeds size limit")
++			}
 +			response.Body = io.NopCloser(bytes.NewReader(data))
 +			response.Header.Del("Content-Encoding")
 +			response.Header.Del("Content-Length")
@@ -632,8 +634,8 @@ index 646ebe3..4ec6d6d 100644
  	}
  
  	input := emulator.Request{URL: request.URL, Method: request.Method, Operation: e.operation, Format: string(request.ResponseFormat), Timeout: request.Timeout, Body: body, Headers: make(http.Header), NoRedirects: request.NoRedirects, Raw: request.ResponseFormat == apphttp.ResponseFormatRaw}
-@@ -102,6 +145,13 @@ func (e *executor) Do(request *http.Request) (*http.Response, error) {
- 		return e.backend.requestTransport(emulator.Request{Operation: "authenticate"})(request)
+@@ -106,6 +147,13 @@ func (e *executor) Do(request *http.Request) (*http.Response, error) {
+ 		return e.backend.requestTransport(emulator.Request{Operation: "sap"})(request)
  	}
  
 +	if e.operation == "direct-stream" {
@@ -646,177 +648,20 @@ index 646ebe3..4ec6d6d 100644
  	var body []byte
  
  	var err error
-diff --git a/internal/storeauth/store_amd.go b/internal/storeauth/store_amd.go
-index 1db66bc..88692e2 100644
---- a/internal/storeauth/store_amd.go
-+++ b/internal/storeauth/store_amd.go
-@@ -1,10 +1,12 @@
- package storeauth
- 
- import (
-+	"bytes"
- 	"context"
- 	"encoding/json"
- 	"errors"
- 	"fmt"
-+	"sync"
- 
- 	"github.com/majd/ipatool/v2/internal/sap/assets"
- 	"github.com/majd/ipatool/v2/internal/sap/machine"
-@@ -12,8 +14,52 @@ import (
- 	"github.com/majd/ipatool/v2/internal/store/profile"
- )
- 
-+// persistentAMD keeps the heavyweight ModernADI (4 Unicorn VMs) and
-+// AppleMediaServices emulator warm across requests in a long-lived process.
-+type persistentAMD struct {
-+	mu           sync.Mutex
-+	identifier   []byte
-+	provisioning []byte
-+	adi          *machine.ModernADI
-+	framework    *emulator.Runtime
-+	fwUses       int
-+}
-+
-+const maxFrameworkReuses = 100
-+
-+var sharedAMD persistentAMD
-+
-+// ClosePersistentAMD releases any cached Unicorn VMs owned by StoreAMDHeaders.
-+func ClosePersistentAMD() {
-+	sharedAMD.mu.Lock()
-+	defer sharedAMD.mu.Unlock()
-+	sharedAMD.resetLocked()
-+}
-+
-+func (p *persistentAMD) resetLocked() {
-+	if p.framework != nil {
-+		_ = p.framework.Close()
-+		p.framework = nil
-+	}
-+	if p.adi != nil {
-+		_ = p.adi.Close()
-+		p.adi = nil
-+	}
-+	p.identifier = nil
-+	p.provisioning = nil
-+	p.fwUses = 0
-+}
-+
-+func (p *persistentAMD) resetFrameworkLocked() {
-+	if p.framework != nil {
-+		_ = p.framework.Close()
-+		p.framework = nil
-+	}
-+	p.fwUses = 0
-+}
-+
- // StoreAMDHeaders executes AppleMediaServices' type-2 anisette flow and its
--// com.apple.adid dependency entirely inside the pinned Unicorn runtimes.
-+// com.apple.adid dependency inside cached pinned Unicorn runtimes.
- func StoreAMDHeaders(ctx context.Context, encoded []byte, endpoint string, hardwareID []byte) (map[string]string, []byte, error) {
- 	if ctx == nil {
- 		return nil, nil, errors.New("store AMD context is nil")
-@@ -28,45 +74,66 @@ func StoreAMDHeaders(ctx context.Context, encoded []byte, endpoint string, hardw
- 		return nil, nil, errors.New("store AMD state is not provisioned; run 'ipatool auth login' to authenticate")
- 	}
- 
-+	sharedAMD.mu.Lock()
-+	defer sharedAMD.mu.Unlock()
-+
- 	bundle, err := assets.Load(ctx)
- 	if err != nil {
- 		return nil, nil, fmt.Errorf("load Store AMD assets: %w", err)
- 	}
- 
--	adi, err := machine.OpenModernADI(ctx, bundle, state.Identifier, state.Provisioning)
--	if err != nil {
--		return nil, nil, fmt.Errorf("open Store AMD service: %w", err)
--	}
--
--	defer func() { _ = adi.Close() }()
--
- 	prepared, err := profile.Load(ctx)
- 	if err != nil {
- 		return nil, nil, fmt.Errorf("load Store AMD framework profile: %w", err)
- 	}
- 
--	framework, err := emulator.Open(ctx, bundle.AppleMediaServices, prepared)
--	if err != nil {
--		return nil, nil, fmt.Errorf("open Store AMD framework: %w", err)
-+	// Reuse ModernADI when the host identifier and provisioning state match.
-+	if sharedAMD.adi == nil || !bytes.Equal(sharedAMD.identifier, state.Identifier) || !bytes.Equal(sharedAMD.provisioning, state.Provisioning) {
-+		sharedAMD.resetLocked()
-+		adi, openErr := machine.OpenModernADI(ctx, bundle, state.Identifier, state.Provisioning)
-+		if openErr != nil {
-+			return nil, nil, fmt.Errorf("open Store AMD service: %w", openErr)
-+		}
-+		sharedAMD.adi = adi
-+		sharedAMD.identifier = append([]byte(nil), state.Identifier...)
-+		sharedAMD.provisioning = append([]byte(nil), state.Provisioning...)
- 	}
- 
--	defer func() { _ = framework.Close() }()
--
--	headers, err := framework.StoreAMDHeaders(endpoint, hardwareID, func(service string, request []byte) ([]byte, error) {
--		if service != "com.apple.adid" {
--			return nil, fmt.Errorf("unsupported Store AMD XPC service %s", service)
-+	runHeaders := func() (map[string]string, error) {
-+		if sharedAMD.framework == nil || sharedAMD.fwUses >= maxFrameworkReuses {
-+			sharedAMD.resetFrameworkLocked()
-+			fw, openErr := emulator.Open(ctx, bundle.AppleMediaServices, prepared)
-+			if openErr != nil {
-+				return nil, fmt.Errorf("open Store AMD framework: %w", openErr)
-+			}
-+			sharedAMD.framework = fw
-+			sharedAMD.fwUses = 0
- 		}
-+		sharedAMD.fwUses++
-+		return sharedAMD.framework.StoreAMDHeaders(endpoint, hardwareID, func(service string, request []byte) ([]byte, error) {
-+			if service != "com.apple.adid" {
-+				return nil, fmt.Errorf("unsupported Store AMD XPC service %s", service)
-+			}
-+			return sharedAMD.adi.ExchangeXPC(request)
-+		})
-+	}
- 
--		return adi.ExchangeXPC(request)
--	})
-+	headers, err := runHeaders()
- 	if err != nil {
--		return nil, nil, fmt.Errorf("run Store AMD framework: %w", err)
-+		// Retry once with a fresh emulator runtime in case guest heap/state degraded.
-+		sharedAMD.resetFrameworkLocked()
-+		headers, err = runHeaders()
-+		if err != nil {
-+			sharedAMD.resetLocked()
-+			return nil, nil, fmt.Errorf("run Store AMD framework: %w", err)
-+		}
- 	}
- 
--	state.Provisioning, err = adi.State()
-+	state.Provisioning, err = sharedAMD.adi.State()
- 	if err != nil {
- 		return nil, nil, fmt.Errorf("persist Store AMD state: %w", err)
- 	}
-+	sharedAMD.provisioning = append([]byte(nil), state.Provisioning...)
- 
- 	updated, err := json.Marshal(state)
- 	if err != nil {
 diff --git a/pkg/appstore/appstore.go b/pkg/appstore/appstore.go
-index 4ed7dc7..2cbf6c8 100644
+index d058fcc..15c1f23 100644
 --- a/pkg/appstore/appstore.go
 +++ b/pkg/appstore/appstore.go
-@@ -58,6 +58,8 @@ type appstore struct {
- 	storefrontCountryCodes map[string]string
- 	storefrontListLoaded   bool
- 	bagClient              http.Client[bagResult]
-+	bagMu                  sync.Mutex
-+	bagCache               map[string]cachedURLBag
- 	ownedAppsClient        http.Client[[]byte]
- 	httpClient             http.Client[interface{}]
- 	macDecrypterFactory    macPackageDecrypterFactory
-@@ -102,17 +104,17 @@ func NewAppStore(args Args) AppStore {
+@@ -74,7 +74,7 @@ type appstore struct {
+ 	amdSession             *storeauth.StoreAMDSession
+ 	amdWarmup              *amdWarmupState
+ 	bagMu                  sync.Mutex
+-	cachedBags             map[string]urlBag
++	cachedBags             map[string]cachedURLBag
+ }
+ 
+ type Args struct {
+@@ -107,17 +107,17 @@ func NewAppStore(args Args) AppStore {
  	return &appstore{
  		keychain:            args.Keychain,
  		loginClient:         http.NewClient[loginResult](http.Args{CookieJar: args.CookieJar, Authentication: true, Executor: backend.Client("authenticate")}),
@@ -838,37 +683,29 @@ index 4ed7dc7..2cbf6c8 100644
  		actionSignerFactory: actionSignerFactory,
  		authRetrySleep:      time.Sleep,
 diff --git a/pkg/appstore/appstore_amd.go b/pkg/appstore/appstore_amd.go
-index 3e87b8a..26c0d63 100644
+index 8dda82a..b83209f 100644
 --- a/pkg/appstore/appstore_amd.go
 +++ b/pkg/appstore/appstore_amd.go
-@@ -1,6 +1,7 @@
- package appstore
- 
- import (
-+	"bytes"
- 	"context"
- 	"errors"
- 	"fmt"
-@@ -39,12 +40,13 @@ func (t *appstore) storeAMDProof(ctx context.Context, endpoint string, hardwareI
+@@ -161,11 +161,13 @@ func (t *appstore) storeAMDProof(ctx context.Context, endpoint string, hardwareI
  		return nil, errors.New("keychain is not configured")
  	}
  
 -	if err = t.keychain.Set(anisetteKeychainKey, state); err != nil {
 -		return nil, fmt.Errorf("save Store AMD state: %w", err)
+-	}
 +	if !bytes.Equal(state, t.anisetteState) {
 +		if err = t.keychain.Set(anisetteKeychainKey, state); err != nil {
 +			return nil, fmt.Errorf("save Store AMD state: %w", err)
 +		}
-+		t.anisetteState = state
- 	}
  
 -	t.anisetteState = state
--
++		t.anisetteState = state
++	}
+ 
  	return proof, nil
  }
- 
 diff --git a/pkg/appstore/appstore_bag.go b/pkg/appstore/appstore_bag.go
-index 735b9e1..38f539d 100644
+index 0df3fdf..4ccb6ef 100644
 --- a/pkg/appstore/appstore_bag.go
 +++ b/pkg/appstore/appstore_bag.go
 @@ -7,10 +7,18 @@ import (
@@ -890,80 +727,41 @@ index 735b9e1..38f539d 100644
  type BagInput struct{}
  
  type BagOutput struct {
-@@ -72,6 +80,13 @@ func (t *appstore) bag(guid string) (BagOutput, error) {
+@@ -77,8 +85,8 @@ func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
+ 		cached, ok := t.cachedBags[guid]
+ 		t.bagMu.Unlock()
  
- // Service endpoint discovery does not require the authentication-specific SAP configuration.
- func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
-+	t.bagMu.Lock()
-+	if entry, ok := t.bagCache[guid]; ok && time.Since(entry.fetchedAt) < urlBagCacheTTL {
-+		t.bagMu.Unlock()
-+		return entry.bag, nil
-+	}
-+	t.bagMu.Unlock()
-+
- 	res, err := t.bagClient.Send(t.bagRequest(guid))
- 	if err != nil {
- 		return urlBag{}, fmt.Errorf("failed to send http request: %w", err)
-@@ -90,24 +105,31 @@ func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
- 		bag.TermsCheckEndpoint = res.Data.TermsCheckEndpoint
+-		if ok {
+-			return cached, nil
++		if ok && time.Since(cached.fetchedAt) < urlBagCacheTTL {
++			return cached.bag, nil
+ 		}
  	}
  
--	if bag.AuthEndpoint != "" || bag.EntDownloadEndpoint != "" ||
--		bag.RedownloadEndpoint != "" || bag.UpdateEndpoint != "" ||
--		bag.SAPSetupEndpoint != "" || bag.SAPSetupCertEndpoint != "" ||
--		bag.SAPVersion != "" {
--		return bag, nil
--	}
--
--	return urlBag{
--		AuthEndpoint:         res.Data.AuthEndpoint,
--		EntDownloadEndpoint:  res.Data.EntDownloadEndpoint,
--		RedownloadEndpoint:   res.Data.RedownloadEndpoint,
--		UpdateEndpoint:       res.Data.UpdateEndpoint,
--		SAPSetupEndpoint:     res.Data.SAPSetupEndpoint,
--		SAPSetupCertEndpoint: res.Data.SAPSetupCertEndpoint,
--		SAPVersion:           res.Data.SAPVersion,
--		TermsInfoEndpoint:    bag.TermsInfoEndpoint,
--		TermsCheckEndpoint:   bag.TermsCheckEndpoint,
--	}, nil
-+	if bag.AuthEndpoint == "" && bag.EntDownloadEndpoint == "" &&
-+		bag.RedownloadEndpoint == "" && bag.UpdateEndpoint == "" &&
-+		bag.SAPSetupEndpoint == "" && bag.SAPSetupCertEndpoint == "" &&
-+		bag.SAPVersion == "" {
-+		bag = urlBag{
-+			AuthEndpoint:         res.Data.AuthEndpoint,
-+			EntDownloadEndpoint:  res.Data.EntDownloadEndpoint,
-+			RedownloadEndpoint:   res.Data.RedownloadEndpoint,
-+			UpdateEndpoint:       res.Data.UpdateEndpoint,
-+			SAPSetupEndpoint:     res.Data.SAPSetupEndpoint,
-+			SAPSetupCertEndpoint: res.Data.SAPSetupCertEndpoint,
-+			SAPVersion:           res.Data.SAPVersion,
-+			TermsInfoEndpoint:    bag.TermsInfoEndpoint,
-+			TermsCheckEndpoint:   bag.TermsCheckEndpoint,
-+		}
-+	}
-+
-+	t.bagMu.Lock()
-+	if t.bagCache == nil {
-+		t.bagCache = make(map[string]cachedURLBag)
-+	}
-+	t.bagCache[guid] = cachedURLBag{bag: bag, fetchedAt: time.Now()}
-+	t.bagMu.Unlock()
-+
-+	return bag, nil
- }
+@@ -120,10 +128,10 @@ func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
+ 	if t.authBackend != nil {
+ 		t.bagMu.Lock()
+ 		if t.cachedBags == nil {
+-			t.cachedBags = make(map[string]urlBag)
++			t.cachedBags = make(map[string]cachedURLBag)
+ 		}
  
- type bagResult struct {
+-		t.cachedBags[guid] = bag
++		t.cachedBags[guid] = cachedURLBag{bag: bag, fetchedAt: time.Now()}
+ 		t.bagMu.Unlock()
+ 	}
+ 
 diff --git a/pkg/appstore/appstore_fast.go b/pkg/appstore/appstore_fast.go
 new file mode 100644
-index 0000000..e57568a
+index 0000000..a4b50d2
 --- /dev/null
 +++ b/pkg/appstore/appstore_fast.go
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,292 @@
 +package appstore
 +
 +import (
 +	"archive/zip"
++	"bufio"
 +	"context"
 +	"encoding/base64"
 +	"encoding/hex"
@@ -972,9 +770,6 @@ index 0000000..e57568a
 +	"os"
 +	"strings"
 +
-+	"github.com/majd/ipatool/v2/internal/sap/assets"
-+	"github.com/majd/ipatool/v2/internal/store/profile"
-+	"github.com/majd/ipatool/v2/internal/storeauth"
 +	"howett.net/plist"
 +)
 +
@@ -1024,7 +819,10 @@ index 0000000..e57568a
 +}
 +
 +func (t *appstore) CloseRuntime() {
-+	storeauth.ClosePersistentAMD()
++	t.authStateMu.Lock()
++	t.resetStoreAMDSessionLocked()
++	t.authStateMu.Unlock()
++
 +	if t.authBackend != nil {
 +		t.authBackend.CloseIdleConnections()
 +	}
@@ -1035,13 +833,8 @@ index 0000000..e57568a
 +		ctx = context.Background()
 +	}
 +
-+	if _, err := assets.Load(ctx); err != nil {
-+		return err
-+	}
-+
-+	if _, err := profile.Load(ctx); err != nil {
-+		return err
-+	}
++	// Start booting ModernADI + AppleMediaServices concurrently with bag fetch.
++	t.prewarmStoreAMD(ctx)
 +
 +	macAddr, err := t.machine.MacAddress()
 +	if err == nil {
@@ -1061,6 +854,8 @@ index 0000000..e57568a
 +	if platform == "" {
 +		platform = PlatformIPhone
 +	}
++
++	t.prewarmStoreAMD(input.Context)
 +
 +	macAddr, err := t.machine.MacAddress()
 +	if err != nil {
@@ -1204,7 +999,14 @@ index 0000000..e57568a
 +		}
 +	}()
 +
-+	dstZip := zip.NewWriter(dstFile)
++	dstBuf := bufio.NewWriterSize(dstFile, 256*1024)
++	defer func() {
++		if flushErr := dstBuf.Flush(); flushErr != nil {
++			err = joinCleanupError(err, "failed to flush patched file", flushErr)
++		}
++	}()
++
++	dstZip := zip.NewWriter(dstBuf)
 +	defer func() {
 +		if closeErr := dstZip.Close(); closeErr != nil {
 +			err = joinCleanupError(err, "failed to close zip writer", closeErr)
@@ -1240,37 +1042,18 @@ index 0000000..e57568a
 +	}
 +
 +	if len(sinfs) > 0 {
-+		bundleName, bErr := t.readBundleName(srcZip)
-+		if bErr != nil {
-+			return fmt.Errorf("failed to read bundle name: %w", bErr)
-+		}
-+		manifest, mErr := t.readManifestPlist(srcZip)
-+		if mErr != nil {
-+			return fmt.Errorf("failed to read manifest plist: %w", mErr)
-+		}
-+		info, iErr := t.readInfoPlist(srcZip)
-+		if iErr != nil {
-+			return fmt.Errorf("failed to read info plist: %w", iErr)
-+		}
-+
-+		if manifest != nil {
-+			if err := t.replicateSinfFromManifest(*manifest, dstZip, sinfs, bundleName); err != nil {
-+				return fmt.Errorf("failed to replicate sinf: %w", err)
-+			}
-+		} else if info != nil {
-+			if err := t.replicateSinfFromInfo(*info, dstZip, sinfs, bundleName); err != nil {
-+				return fmt.Errorf("failed to replicate sinf: %w", err)
-+			}
++		if err := t.writeSinfs(srcZip, dstZip, sinfs); err != nil {
++			return err
 +		}
 +	}
 +
 +	return nil
 +}
 diff --git a/pkg/appstore/appstore_partial_zip.go b/pkg/appstore/appstore_partial_zip.go
-index d688743..9292864 100644
+index b40793f..87fddc1 100644
 --- a/pkg/appstore/appstore_partial_zip.go
 +++ b/pkg/appstore/appstore_partial_zip.go
-@@ -52,22 +52,29 @@ func newHTTPRangeReaderAt(client apphttp.Client[interface{}], url string) (*http
+@@ -58,16 +58,18 @@ func newHTTPRangeReaderAt(client apphttp.Client[interface{}], url string) (*http
  		return nil, 0, errors.New("url is empty")
  	}
  
@@ -1281,15 +1064,43 @@ index d688743..9292864 100644
  	}
  
  	return &httpRangeReaderAt{
--		client: client,
--		url:    url,
--		size:   size,
+-		client:    client,
+-		url:       url,
+-		size:      size,
+-		readAhead: rangeReaderReadAhead,
 +		client:      client,
 +		url:         url,
 +		size:        size,
++		readAhead:   rangeReaderReadAhead,
 +		windowStart: 0,
 +		window:      fullBody,
  	}, size, nil
+ }
+ 
+@@ -97,6 +99,22 @@ func newIPATailRangeReaderAt(client apphttp.Client[interface{}], url string) (*h
+ 		defer res.Body.Close()
+ 	}
+ 
++	if res.StatusCode == http.StatusOK {
++		const maxFullBody = 64 << 20
++		body, readErr := io.ReadAll(io.LimitReader(res.Body, maxFullBody+1))
++		if readErr == nil && len(body) <= maxFullBody {
++			return &httpRangeReaderAt{
++				client:      client,
++				url:         url,
++				size:        int64(len(body)),
++				readAhead:   rangeReaderReadAhead,
++				windowStart: 0,
++				window:      body,
++			}, int64(len(body)), nil
++		}
++		return newHTTPRangeReaderAt(client, url)
++	}
++
+ 	if res.StatusCode != http.StatusPartialContent {
+ 		return newHTTPRangeReaderAt(client, url)
+ 	}
+@@ -122,9 +140,14 @@ func newIPATailRangeReaderAt(client apphttp.Client[interface{}], url string) (*h
  }
  
  func remoteFileSize(client apphttp.Client[interface{}], url string) (int64, error) {
@@ -1305,7 +1116,7 @@ index d688743..9292864 100644
  	}
  
  	req.Header.Set("Accept-Encoding", "identity")
-@@ -75,27 +82,42 @@ func remoteFileSize(client apphttp.Client[interface{}], url string) (int64, erro
+@@ -132,27 +155,42 @@ func remoteFileSize(client apphttp.Client[interface{}], url string) (int64, erro
  
  	res, err := client.Do(req)
  	if err != nil {
@@ -1353,22 +1164,3 @@ index d688743..9292864 100644
  }
  
  func parseContentRange(header string) (int64, int64, int64, error) {
-@@ -197,6 +219,18 @@ func (r *httpRangeReaderAt) fetch(start, stop int64) ([]byte, error) {
- 		defer res.Body.Close()
- 	}
- 
-+	if res.StatusCode == http.StatusOK {
-+		const maxFullBody = 64 << 20
-+		body, readErr := io.ReadAll(io.LimitReader(res.Body, maxFullBody+1))
-+		if readErr != nil {
-+			return nil, fmt.Errorf("failed to read response body: %w", readErr)
-+		}
-+		if len(body) > maxFullBody || stop >= int64(len(body)) {
-+			return nil, fmt.Errorf("unexpected full response length %d for bytes %d-%d", len(body), start, stop)
-+		}
-+		return body[start : stop+1], nil
-+	}
-+
- 	if res.StatusCode != http.StatusPartialContent {
- 		return nil, fmt.Errorf("expected partial content response, got status %d", res.StatusCode)
- 	}
