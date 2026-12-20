@@ -15,7 +15,7 @@ A macOS app for downgrading iOS apps to older versions. It provides a GUI for br
 ## Requirements
 
 - macOS 14.0+
-- An iOS device connected via USB
+- An iOS device connected via USB or Wi-Fi (see [Connecting Over Wi-Fi](#connecting-over-wi-fi))
 - An Apple ID (for downloading apps from the App Store)
 
 ## Install
@@ -39,6 +39,16 @@ This is normal and safe:
 - The password it asks for is your **Mac login (user account) password** — *not* your Apple ID password.
 - It is macOS asking permission for ipatool to securely read the Apple ID credentials stored in your Keychain, so you don't have to type them every time.
 - Select **Always Allow** so you only see it once. If you pick **Allow**, macOS may ask again on the next operation — simply pick **Always Allow**.
+
+## Connecting Over Wi-Fi
+
+AppDowngrader supports wireless connections through macOS's Finder Wi-Fi sync (`usbmuxd`). To enable it:
+
+1. Connect your iPhone to your Mac via USB and trust this computer if prompted.
+2. Open **Finder**, select your iPhone in the sidebar, and scroll down to **Options** under the **General** tab.
+3. Check **Show this iPhone when on Wi-Fi** and click **Apply**.
+
+After that, you can unplug the USB cable and AppDowngrader will automatically detect your iPhone whenever both devices are on the same Wi-Fi network. Note that this Finder option is required even if Xcode or iPhone Mirroring can already see your device wirelessly.
 
 ## Build from Source
 

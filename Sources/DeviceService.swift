@@ -23,7 +23,10 @@ enum DeviceService {
               let json = parseJSON(result.stdout) as? [String: Any],
               let list = json["deviceList"] as? [String]
         else { return [] }
-        return list
+        // `go-ios list` returns one entry per transport when a device is attached
+        // over both USB and Wi-Fi; deduplicate while preserving order.
+        var seen = Set<String>()
+        return list.filter { seen.insert($0).inserted }
     }
 
     static func getDeviceInfo(udid: String) async throws -> Device {
