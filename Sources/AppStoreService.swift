@@ -57,6 +57,7 @@ enum AppStoreService {
     enum LoginResult {
         case success
         case requires2FA
+        case invalid2FA(String, mayBeWrongCredentials: Bool)
         case failure(String)
     }
 
@@ -183,7 +184,14 @@ enum AppStoreService {
                     + "downloaded is discarded - a retry starts from zero."
             )
         } catch let rpcErr as IPAToolRPC.RPCError {
-            if rpcErr.code == "invalid_2fa" || rpcErr.code == "invalid_credentials" {
+            if rpcErr.code == "invalid_2fa" {
+                // Local format checks (e.g. "2FA code must contain exactly six digits")
+                // fail before hitting Apple; server rejections can also mean wrong email/password
+                // because Apple's Store auth API returns the same BadLogin response (majd/ipatool#698).
+                let mayBeWrongCredentials = !rpcErr.message.localizedCaseInsensitiveContains("six digits")
+                return .invalid2FA(rpcErr.message, mayBeWrongCredentials: mayBeWrongCredentials)
+            }
+            if rpcErr.code == "invalid_credentials" {
                 return .failure(rpcErr.message)
             }
             if rpcErr.code == "requires_2fa"

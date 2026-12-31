@@ -301,10 +301,19 @@ struct AuthSheet: View {
         }
     }
 
+    private var canSubmitCredentials: Bool {
+        !state.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !state.password.isEmpty
+    }
+
+    private var canSubmitAuthCode: Bool {
+        !state.authCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         @Bindable var state = state
 
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             Text("Apple ID Login")
                 .font(.title2.bold())
 
@@ -316,36 +325,114 @@ struct AuthSheet: View {
                 Label("Already authenticated", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
 
-                Button("Logout") {
-                    Task { await state.logout() }
+                HStack(spacing: 10) {
+                    Button("Logout") {
+                        Task { await state.logout() }
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Close") { dismiss() }
+                        .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
             } else if state.authStep == .twoFactor {
-                Text("A verification code has been sent to your device.\nEnter it below to continue.")
+                HStack(spacing: 8) {
+                    Text(state.email.trimmingCharacters(in: .whitespacesAndNewlines))
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Button("Edit") {
+                        state.returnToCredentials()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .disabled(isLoggingIn)
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .padding(.vertical, 4)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+                .overlay(Capsule().strokeBorder(.separator.opacity(0.5), lineWidth: 1))
+
+                Text("Enter the 6-digit verification code sent to your trusted Apple devices.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                TextField("Verification Code", text: $state.authCode)
+                TextField("000 000", text: $state.authCode)
                     .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+                    .multilineTextAlignment(.center)
                     .disabled(isLoggingIn)
-                    .onSubmit { if !state.authCode.isEmpty { state.startLogin() } }
+                    .onSubmit { if canSubmitAuthCode { state.startLogin() } }
 
                 if case .error(let msg) = state.status {
-                    Text(msg)
-                        .foregroundStyle(.red)
+                    if state.authErrorMayBeWrongCredentials {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(msg)
+                                .foregroundStyle(.red)
+                                .font(.caption.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Apple also returns this when your email or password is wrong and no code was sent.")
+                                .foregroundStyle(.secondary)
+                                .font(.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button {
+                                state.returnToCredentials()
+                            } label: {
+                                Label("Check Email & Password", systemImage: "arrow.left")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accentColor)
+                            .disabled(isLoggingIn)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(Color.red.opacity(0.26), lineWidth: 1)
+                        )
+                    } else {
+                        Text(msg)
+                            .foregroundStyle(.red)
+                            .font(.caption)
+                            // Without this the sheet keeps the height it had while the loading
+                            // label was a single line and the error gets truncated with "..." -
+                            // exactly what "Stopped. ipatool cannot resume, so what it had
+                            // already downlo..." looked like.
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text("No prompt on your devices? Double-check your email and regular Apple ID password via Edit.")
+                        .foregroundStyle(.tertiary)
                         .font(.caption)
-                        // Without this the sheet keeps the height it had while the loading
-                        // label was a single line and the error gets truncated with "..." -
-                        // exactly what "Stopped. ipatool cannot resume, so what it had
-                        // already downlo..." looked like.
+                        .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 loginStatus
 
-                primaryButton("Verify", disabled: state.authCode.isEmpty) {
-                    state.startLogin()
+                HStack {
+                    Button("Close") {
+                        state.returnToCredentials()
+                        dismiss()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isLoggingIn)
+
+                    Spacer()
+
+                    primaryButton("Verify", disabled: !canSubmitAuthCode) {
+                        state.startLogin()
+                    }
                 }
+                .padding(.top, 2)
             } else {
                 Text("Login with your Apple ID to download apps")
                     .foregroundStyle(.secondary)
@@ -359,7 +446,7 @@ struct AuthSheet: View {
                     .textFieldStyle(.roundedBorder)
                     .disabled(isLoggingIn)
                     .onSubmit {
-                        if !state.email.isEmpty && !state.password.isEmpty { state.startLogin() }
+                        if canSubmitCredentials { state.startLogin() }
                     }
 
                 if case .error(let msg) = state.status {
@@ -375,18 +462,26 @@ struct AuthSheet: View {
 
                 loginStatus
 
-                primaryButton(
-                    "Login", disabled: state.email.isEmpty || state.password.isEmpty
-                ) {
-                    state.startLogin()
-                }
-            }
+                HStack {
+                    Button("Close") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .disabled(isLoggingIn)
 
-            Button("Close") { dismiss() }
-                .buttonStyle(.bordered)
-                .disabled(isLoggingIn)
+                    Spacer()
+
+                    primaryButton("Login", disabled: !canSubmitCredentials) {
+                        state.startLogin()
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(24)
         .frame(width: 360)
+        .onDisappear {
+            if state.authStep == .twoFactor && !isLoggingIn {
+                state.returnToCredentials()
+            }
+        }
     }
 }

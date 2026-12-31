@@ -36,6 +36,7 @@ class AppState {
     var email = ""
     var password = ""
     var authCode = ""
+    var authErrorMayBeWrongCredentials = false
     var showAuthSheet = false
     private var retryAfterLogin: (@MainActor () async -> Void)?
 
@@ -232,8 +233,18 @@ class AppState {
         loginTask?.cancel()
     }
 
+    func returnToCredentials() {
+        authStep = .credentials
+        authCode = ""
+        authErrorMayBeWrongCredentials = false
+        if case .error = status {
+            status = .idle
+        }
+    }
+
     func login() async {
         let is2FA = authStep == .twoFactor
+        authErrorMayBeWrongCredentials = false
         Logger.shared.info("Login started (\(is2FA ? "2FA verification" : "credentials"))")
         status = .loading(
             is2FA || AppStoreService.assetsReady()
@@ -253,9 +264,11 @@ class AppState {
         }
         defer { monitor.cancel() }
         do {
+            let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedCode = authCode.trimmingCharacters(in: .whitespacesAndNewlines)
             let result = try await AppStoreService.login(
-                email: email, password: password,
-                authCode: is2FA ? authCode : nil,
+                email: trimmedEmail, password: password,
+                authCode: is2FA ? trimmedCode : nil,
                 preexistingWorkspaces: preexisting
             )
             switch result {
@@ -267,6 +280,7 @@ class AppState {
                 password = ""
                 authCode = ""
                 authStep = .credentials
+                authErrorMayBeWrongCredentials = false
 
                 if let retry = retryAfterLogin {
                     retryAfterLogin = nil
@@ -275,14 +289,21 @@ class AppState {
             case .requires2FA:
                 Logger.shared.info("2FA code required")
                 authStep = .twoFactor
+                authErrorMayBeWrongCredentials = false
                 status = .idle
+            case .invalid2FA(let msg, let mayBeWrongCredentials):
+                Logger.shared.error("2FA verification failed: \(msg)")
+                authErrorMayBeWrongCredentials = mayBeWrongCredentials
+                status = .error(msg)
             case .failure(let msg):
                 Logger.shared.error("Login failed: \(msg)")
+                authErrorMayBeWrongCredentials = false
                 AppStoreService.discardWorkspaces(createdSince: preexisting)
                 status = .error(msg)
             }
         } catch {
             Logger.shared.error("Login threw: \(error.localizedDescription)")
+            authErrorMayBeWrongCredentials = false
             AppStoreService.discardWorkspaces(createdSince: preexisting)
             status = .error(error.localizedDescription)
         }
@@ -293,6 +314,8 @@ class AppState {
         await AppStoreService.revoke()
         isAuthenticated = false
         authStep = .credentials
+        authCode = ""
+        authErrorMayBeWrongCredentials = false
         status = .idle
     }
 
